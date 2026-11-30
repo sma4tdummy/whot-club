@@ -18,6 +18,7 @@ import {
   X,
 } from "lucide-react";
 import WhotCard from "@/components/cards/WhotCard";
+import { WhotCardData } from "@/types/game";
 import {
   GameRoom,
   getGameRoom,
@@ -26,18 +27,326 @@ import {
   subscribeToRoom,
   updateRoomGameState,
 } from "@/lib/roomstore";
-import {
-  callJackpot,
-  callSuspect,
-  canCallJackpot,
-  clearPrivateSuspectReveal,
-  getJackpotLettersDisplay,
-  initJackpotGame,
-  JackpotGameState,
-  JackpotParticipantInput,
-  passCardClockwise,
-  postCodeToPublicFeed,
-} from "@/lib/jackpotEngine";
+import * as jackpotEngine from "@/lib/jackpotEngine";
+
+interface JackpotTeamLike {
+  id: string;
+  name: string;
+  shape?: string;
+  secretCode: string;
+  score?: number;
+  lettersEarned: number;
+}
+
+interface JackpotPlayerLike {
+  id: string;
+  seatIndex: number;
+  name: string;
+  teamId: string;
+  isHuman: boolean;
+  hand: WhotCardData[];
+  suspectLeft: number;
+}
+
+interface PublicCodeDropLike {
+  id: string;
+  senderName: string;
+  senderTeamName: string;
+  code: string;
+  note?: string;
+  timestamp: string;
+}
+
+interface PrivateSuspectRevealLike {
+  id: string;
+  viewerId: string;
+  targetId: string;
+  targetName: string;
+  shownCards: WhotCardData[];
+  hasTwoDifferentShapes?: boolean;
+  refreshedTargetHand?: boolean;
+  summary: string;
+}
+
+interface JackpotGameStateLike {
+  teams: JackpotTeamLike[];
+  players: JackpotPlayerLike[];
+  currentTurnIndex: number;
+  passingHolderId?: string;
+  useSecretCode?: boolean;
+  publicFeed: PublicCodeDropLike[];
+  privateReveal: PrivateSuspectRevealLike | null;
+  statusMessage: string;
+  finalWinnerTeamId: string | null;
+  winReason: string | null;
+}
+
+interface JackpotParticipantInputLike {
+  id: string;
+  name: string;
+  seatIndex?: number;
+}
+
+const JACKPOT_LETTERS = ["J", "A", "C", "K", "P", "O", "T"] as const;
+
+function fallbackLettersDisplay(lettersEarned: number): string {
+  const engineFn = (
+    jackpotEngine as {
+      getJackpotLettersDisplay?: (n: number) => string;
+    }
+  ).getJackpotLettersDisplay;
+  if (typeof engineFn === "function") {
+    return engineFn(lettersEarned);
+  }
+  const clamped = Math.max(0, Math.min(JACKPOT_LETTERS.length, lettersEarned));
+  return clamped === 0 ? "—" : JACKPOT_LETTERS.slice(0, clamped).join("-");
+}
+
+function fallbackCanCallJackpot(
+  state: JackpotGameStateLike,
+  callerId: string
+): boolean {
+  const engineFn = (
+    jackpotEngine as {
+      canCallJackpot?: (s: JackpotGameStateLike, id: string) => boolean;
+    }
+  ).canCallJackpot;
+  if (typeof engineFn === "function") {
+    return engineFn(state, callerId);
+  }
+  const caller = state.players.find((p) => p.id === callerId);
+  if (!caller) return false;
+  const partner = state.players.find(
+    (p) => p.teamId === caller.teamId && p.id !== caller.id
+  );
+  if (!partner) return false;
+  const counts = new Map<string, number>();
+  for (const c of partner.hand) {
+    if (c.shape !== "whot") {
+      counts.set(c.shape, (counts.get(c.shape) ?? 0) + 1);
+      if ((counts.get(c.shape) ?? 0) >= 4) return true;
+    }
+  }
+  return false;
+}
+
+function fallbackInitJackpot(
+  totalPlayers: 4 | 6 | 8 | 10,
+  participants: JackpotParticipantInputLike[],
+  options?: { useSecretCode?: boolean }
+): JackpotGameStateLike {
+  const engineFn = (
+    jackpotEngine as {
+      initJackpotGame?: (
+        n: 4 | 6 | 8 | 10,
+        p?: JackpotParticipantInputLike[],
+        o?: { useSecretCode?: boolean }
+      ) => JackpotGameStateLike;
+    }
+  ).initJackpotGame;
+  if (typeof engineFn === "function") {
+    return engineFn(totalPlayers, participants, options);
+  }
+
+  const teamCount = totalPlayers / 2;
+  const shapes: WhotCardData["shape"][] = [
+    "circle",
+    "triangle",
+    "cross",
+    "square",
+    "star",
+  ];
+  const teams: JackpotTeamLike[] = Array.from({ length: teamCount }, (_, i) => ({
+    id: `team-${i + 1}`,
+    name: `Team ${i + 1}`,
+    shape: shapes[i % shapes.length],
+    secretCode: String(Math.floor(1000 + Math.random() * 9000)),
+    score: 0,
+    lettersEarned: 0,
+  }));
+
+  const players: JackpotPlayerLike[] = Array.from(
+    { length: totalPlayers },
+    (_, seat) => {
+      const p = participants[seat];
+      const hand: WhotCardData[] = Array.from({ length: 4 }, (_, cIdx) => ({
+        id: `jp-${seat}-${cIdx}`,
+        shape: shapes[(seat + cIdx) % shapes.length],
+        number: 0,
+      }));
+      return {
+        id: p?.id || `jp-p-${seat + 1}`,
+        seatIndex: typeof p?.seatIndex === "number" ? p.seatIndex : seat,
+        name: p?.name || `Player ${seat + 1}`,
+        teamId: teams[seat % teamCount].id,
+        isHuman: true,
+        hand,
+        suspectLeft: 3,
+      };
+    }
+  );
+
+  return {
+    teams,
+    players,
+    currentTurnIndex: 0,
+    passingHolderId: players[0]?.id,
+    useSecretCode: options?.useSecretCode ?? true,
+    publicFeed: [],
+    privateReveal: null,
+    statusMessage: "JACKPOT started!",
+    finalWinnerTeamId: null,
+    winReason: null,
+  };
+}
+
+function fallbackPassCard(
+  state: JackpotGameStateLike,
+  playerId: string,
+  cardId: string
+): JackpotGameStateLike {
+  const engineFn = (
+    jackpotEngine as {
+      passCardClockwise?: (
+        s: JackpotGameStateLike,
+        pid: string,
+        cid: string
+      ) => JackpotGameStateLike;
+    }
+  ).passCardClockwise;
+  if (typeof engineFn === "function") {
+    return engineFn(state, playerId, cardId);
+  }
+
+  const senderIndex = state.players.findIndex((p) => p.id === playerId);
+  if (senderIndex !== state.currentTurnIndex) return state;
+  const sender = state.players[senderIndex];
+  const card = sender.hand.find((c) => c.id === cardId);
+  if (!card) return state;
+
+  const receiverIndex = (senderIndex + 1) % state.players.length;
+  const receiver = state.players[receiverIndex];
+
+  const players = state.players.map((p, idx) => {
+    if (idx === senderIndex) {
+      return { ...p, hand: p.hand.filter((c) => c.id !== cardId) };
+    }
+    if (idx === receiverIndex) {
+      return { ...p, hand: [...p.hand, card] };
+    }
+    return p;
+  });
+
+  return {
+    ...state,
+    players,
+    currentTurnIndex: receiverIndex,
+    passingHolderId: receiver.id,
+    statusMessage: `${sender.name} passed clockwise to ${receiver.name}.`,
+  };
+}
+
+function fallbackCallJackpot(
+  state: JackpotGameStateLike,
+  callerId: string
+): JackpotGameStateLike {
+  const engineFn = (
+    jackpotEngine as {
+      callJackpot?: (
+        s: JackpotGameStateLike,
+        cid: string
+      ) => JackpotGameStateLike;
+    }
+  ).callJackpot;
+  if (typeof engineFn === "function") {
+    return engineFn(state, callerId);
+  }
+  return state;
+}
+
+function fallbackCallSuspect(
+  state: JackpotGameStateLike,
+  accuserId: string,
+  targetPlayerId: string
+): JackpotGameStateLike {
+  const engineFn = (
+    jackpotEngine as {
+      callSuspect?: (
+        s: JackpotGameStateLike,
+        aid: string,
+        tid: string
+      ) => JackpotGameStateLike;
+    }
+  ).callSuspect;
+  if (typeof engineFn === "function") {
+    return engineFn(state, accuserId, targetPlayerId);
+  }
+  return state;
+}
+
+function fallbackClearReveal(
+  state: JackpotGameStateLike
+): JackpotGameStateLike {
+  const engineFn = (
+    jackpotEngine as {
+      clearPrivateSuspectReveal?: (
+        s: JackpotGameStateLike
+      ) => JackpotGameStateLike;
+    }
+  ).clearPrivateSuspectReveal;
+  if (typeof engineFn === "function") {
+    return engineFn(state);
+  }
+  return { ...state, privateReveal: null };
+}
+
+function fallbackPostCode(
+  state: JackpotGameStateLike,
+  playerId: string,
+  codeInput: string,
+  noteInput?: string
+): { state: JackpotGameStateLike; error?: string } {
+  const engineFn = (
+    jackpotEngine as {
+      postCodeToPublicFeed?: (
+        s: JackpotGameStateLike,
+        pid: string,
+        code: string,
+        note?: string
+      ) => { state: JackpotGameStateLike; error?: string };
+    }
+  ).postCodeToPublicFeed;
+  if (typeof engineFn === "function") {
+    return engineFn(state, playerId, codeInput, noteInput);
+  }
+
+  if (state.useSecretCode === false) {
+    return { state, error: "Secret codes are turned off for this match." };
+  }
+  const cleanCode = codeInput.trim();
+  if (!/^\d{4}$/.test(cleanCode)) {
+    return { state, error: "Enter a 4-digit code." };
+  }
+  const player = state.players.find((p) => p.id === playerId);
+  const team = state.teams.find((t) => t.id === player?.teamId);
+  const entry: PublicCodeDropLike = {
+    id: `drop-${Date.now()}`,
+    senderName: player?.name ?? "Player",
+    senderTeamName: team?.name ?? "Team",
+    code: cleanCode,
+    note: noteInput?.trim() || undefined,
+    timestamp: new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    }),
+  };
+  return {
+    state: {
+      ...state,
+      publicFeed: [entry, ...state.publicFeed],
+    },
+  };
+}
 
 function normalizeEvenCount(n: number): 4 | 6 | 8 | 10 {
   if (n <= 4) return 4;
@@ -46,13 +355,33 @@ function normalizeEvenCount(n: number): 4 | 6 | 8 | 10 {
   return 10;
 }
 
+function isActiveJackpotState(raw: unknown): raw is JackpotGameStateLike {
+  return Boolean(
+    raw &&
+      typeof raw === "object" &&
+      Array.isArray((raw as JackpotGameStateLike).players) &&
+      Array.isArray((raw as JackpotGameStateLike).teams)
+  );
+}
+
+function readSecretCodePreference(raw: unknown): boolean {
+  if (
+    raw &&
+    typeof raw === "object" &&
+    typeof (raw as { useSecretCode?: unknown }).useSecretCode === "boolean"
+  ) {
+    return (raw as { useSecretCode: boolean }).useSecretCode;
+  }
+  return true;
+}
+
 function mergeRoomParticipantsIntoGame(
-  state: JackpotGameState,
+  state: JackpotGameStateLike,
   room: GameRoom
-): JackpotGameState {
+): JackpotGameStateLike {
   if (!room.participants || room.participants.length === 0) return state;
 
-  const updatedPlayers = [...state.players];
+  const updatedPlayers: JackpotPlayerLike[] = [...state.players];
   let changed = false;
 
   room.participants.forEach((part, pIdx) => {
@@ -129,9 +458,10 @@ function JackpotGameContent() {
   const [loadingRoom, setLoadingRoom] = useState<boolean>(Boolean(roomCode));
   const [fillEmptySeatsWithBots, setFillEmptySeatsWithBots] =
     useState<boolean>(false);
+  const [useSecretCode, setUseSecretCode] = useState<boolean>(true);
 
   const [playerCount, setPlayerCount] = useState<4 | 6 | 8 | 10>(4);
-  const [game, setGame] = useState<JackpotGameState | null>(null);
+  const [game, setGame] = useState<JackpotGameStateLike | null>(null);
   const [showRulesModal, setShowRulesModal] = useState(false);
   const [peekTwoCards, setPeekTwoCards] = useState(false);
 
@@ -160,9 +490,10 @@ function JackpotGameContent() {
         if (found) {
           setRoom(found);
           setPlayerCount(normalizeEvenCount(found.maxPlayers));
-          if (found.gameState && typeof found.gameState === "object") {
+          setUseSecretCode(readSecretCodePreference(found.gameState));
+          if (isActiveJackpotState(found.gameState)) {
             const merged = mergeRoomParticipantsIntoGame(
-              found.gameState as JackpotGameState,
+              found.gameState,
               found
             );
             skipNextSyncRef.current = true;
@@ -177,9 +508,10 @@ function JackpotGameContent() {
     const unsubscribe = subscribeToRoom(roomCode, (updated) => {
       if (!active) return;
       setRoom(updated);
-      if (updated.gameState && typeof updated.gameState === "object") {
+      setUseSecretCode(readSecretCodePreference(updated.gameState));
+      if (isActiveJackpotState(updated.gameState)) {
         const merged = mergeRoomParticipantsIntoGame(
-          updated.gameState as JackpotGameState,
+          updated.gameState,
           updated
         );
         skipNextSyncRef.current = true;
@@ -211,8 +543,10 @@ function JackpotGameContent() {
   const canStartMultiplayer =
     !roomCode || humanCount >= 2 || fillEmptySeatsWithBots;
 
-  const buildFreshMatch = (count: 4 | 6 | 8 | 10): JackpotGameState => {
-    const humanParticipants: JackpotParticipantInput[] =
+  const isTogetherMode = !room || room.jackpotMode !== "anywhere";
+
+  const buildFreshMatch = (count: 4 | 6 | 8 | 10): JackpotGameStateLike => {
+    const humanParticipants: JackpotParticipantInputLike[] =
       room && room.participants.length > 0
         ? room.participants.map((p, idx) => ({
             id: p.id,
@@ -222,7 +556,7 @@ function JackpotGameContent() {
         : [{ id: myPlayerId, name: "You", seatIndex: 0 }];
 
     const shouldAddBots = !roomCode || fillEmptySeatsWithBots;
-    const seats: (JackpotParticipantInput & { isBot?: boolean })[] =
+    const seats: (JackpotParticipantInputLike & { isBot?: boolean })[] =
       humanParticipants.map((hp) => ({ ...hp, isBot: false }));
 
     const botPool = [
@@ -260,11 +594,16 @@ function JackpotGameContent() {
       }
     }
 
-    const fresh = initJackpotGame(count, seats);
-    fresh.players = fresh.players.map((player, idx) => ({
-      ...player,
-      isHuman: !seats[idx]?.isBot,
-    }));
+    const effectiveSecretCode = isTogetherMode ? useSecretCode : true;
+    const fresh = fallbackInitJackpot(count, seats, {
+      useSecretCode: effectiveSecretCode,
+    });
+    fresh.players = fresh.players.map(
+      (player: JackpotPlayerLike, idx: number) => ({
+        ...player,
+        isHuman: !seats[idx]?.isBot,
+      })
+    );
     return fresh;
   };
 
@@ -291,14 +630,16 @@ function JackpotGameContent() {
     if (!active || active.isHuman || !active.name.endsWith("(Bot)")) return;
 
     const timer = setTimeout(() => {
-      if (canCallJackpot(game, active.id)) {
-        setGame((prev) => (prev ? callJackpot(prev, active.id) : prev));
+      if (fallbackCanCallJackpot(game, active.id)) {
+        setGame((prev: JackpotGameStateLike | null) =>
+          prev ? fallbackCallJackpot(prev, active.id) : prev
+        );
         return;
       }
       if (active.hand.length > 0) {
         const cardToPass = active.hand[0];
-        setGame((prev) =>
-          prev ? passCardClockwise(prev, active.id, cardToPass.id) : prev
+        setGame((prev: JackpotGameStateLike | null) =>
+          prev ? fallbackPassCard(prev, active.id, cardToPass.id) : prev
         );
       }
     }, 950);
@@ -308,7 +649,7 @@ function JackpotGameContent() {
 
   if (loadingRoom) {
     return (
-      <main className="flex min-h-screen items-center justify-center font-bold">
+      <main className="flex min-h-screen items-center justify-center px-4 font-bold">
         Loading JACKPOT room #{roomCode}...
       </main>
     );
@@ -316,30 +657,29 @@ function JackpotGameContent() {
 
   if (!game) {
     return (
-      <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-5 py-10">
-        <div className="mb-6 flex items-center justify-between">
+      <main className="mx-auto flex min-h-screen w-full max-w-2xl flex-col justify-center px-4 py-8 sm:px-6 sm:py-10">
+        <div className="mb-5 flex items-center justify-between gap-2">
           <Link
             href="/"
-            className="inline-flex items-center gap-2 font-bold text-[#1A1418] hover:underline"
+            className="inline-flex items-center gap-2 text-sm font-bold text-[#1A1418] hover:underline"
           >
-            <ArrowLeft className="h-4 w-4" /> WHOT CLUB
+            <ArrowLeft className="h-4 w-4 shrink-0" /> WHOT CLUB
           </Link>
           <span className="rounded-full border border-[#1A1418] bg-[#C8B6E2] px-3 py-1 text-xs font-bold uppercase">
             {room ? `Room #${room.code}` : "Team Card Mode"}
           </span>
         </div>
 
-        <section className="rounded-3xl border-2 border-[#1A1418] bg-[#FBF7F0] p-6 sm:p-8 wc-card-shadow">
-          <h1 className="font-editorial text-4xl font-black text-[#1E40AF]">
+        <section className="w-full rounded-3xl border-2 border-[#1A1418] bg-[#FBF7F0] p-5 sm:p-8 wc-card-shadow">
+          <h1 className="font-editorial text-3xl sm:text-4xl font-black text-[#1E40AF]">
             JACKPOT
           </h1>
 
-          {/* Live Seated Players List */}
           {room && (
             <div className="mt-4 rounded-2xl border-2 border-[#1A1418] bg-[#F3ECE0] p-4">
-              <div className="flex items-center justify-between text-xs font-black uppercase">
+              <div className="flex items-center justify-between gap-2 text-xs font-black uppercase">
                 <span className="inline-flex items-center gap-1.5">
-                  <Users className="h-4 w-4" /> Real Players in Room (
+                  <Users className="h-4 w-4 shrink-0" /> Real Players in Room (
                   {room.participants.length}/{room.maxPlayers})
                 </span>
                 <span className="font-code">#{room.code}</span>
@@ -349,9 +689,9 @@ function JackpotGameContent() {
                 {room.participants.map((p, idx) => (
                   <div
                     key={p.id}
-                    className="flex items-center justify-between rounded-xl border border-[#1A1418] bg-[#FBF7F0] px-3.5 py-2 text-sm font-bold"
+                    className="flex items-center justify-between gap-2 rounded-xl border border-[#1A1418] bg-[#FBF7F0] px-3.5 py-2 text-sm font-bold"
                   >
-                    <span>
+                    <span className="truncate">
                       {p.name}{" "}
                       {p.id === myPlayerId && (
                         <span className="text-xs font-semibold text-[#1E40AF]">
@@ -359,7 +699,7 @@ function JackpotGameContent() {
                         </span>
                       )}
                     </span>
-                    <span className="rounded-full bg-[#F6D860] px-2.5 py-0.5 text-[11px] font-black uppercase">
+                    <span className="shrink-0 rounded-full bg-[#F6D860] px-2.5 py-0.5 text-[11px] font-black uppercase">
                       Seat {(p.seatIndex ?? idx) + 1}
                       {p.isHost ? " · Host" : ""}
                     </span>
@@ -377,39 +717,67 @@ function JackpotGameContent() {
             </div>
           )}
 
-          {/* Optional Bots Toggle for Room Play */}
-          {room && (
+          {isTogetherMode && (
             <div className="mt-5">
               <button
                 type="button"
+                onClick={() => {
+                  const next = !useSecretCode;
+                  setUseSecretCode(next);
+                  if (roomCode) {
+                    void updateRoomGameState(roomCode, { useSecretCode: next });
+                  }
+                }}
+                className={`flex w-full items-center justify-between gap-3 rounded-xl border-2 border-[#1A1418] px-4 py-3 text-left text-xs sm:text-sm font-bold transition-colors ${
+                  useSecretCode
+                    ? "bg-[#C8B6E2] text-[#1A1418]"
+                    : "bg-[#F3ECE0] text-[#1A1418]"
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <KeyRound className="h-4 w-4 shrink-0" />
+                  <span>Together Mode: Play With Secret Code</span>
+                </span>
+                <span className="font-code shrink-0 rounded-lg border border-[#1A1418] bg-[#FBF7F0] px-2.5 py-0.5 text-xs font-black uppercase">
+                  {useSecretCode ? "ON" : "OFF"}
+                </span>
+              </button>
+            </div>
+          )}
+
+          {room && (
+            <div className="mt-3">
+              <button
+                type="button"
                 onClick={() => setFillEmptySeatsWithBots((prev) => !prev)}
-                className={`flex w-full items-center justify-between rounded-xl border-2 border-[#1A1418] px-4 py-3 text-left text-sm font-bold transition-colors ${
+                className={`flex w-full items-center justify-between gap-3 rounded-xl border-2 border-[#1A1418] px-4 py-3 text-left text-xs sm:text-sm font-bold transition-colors ${
                   fillEmptySeatsWithBots
                     ? "bg-[#F6D860] text-[#1A1418]"
                     : "bg-[#F3ECE0] text-[#1A1418]"
                 }`}
               >
                 <span className="inline-flex items-center gap-2">
-                  <Bot className="h-4 w-4" /> Fill Remaining Seats With Bots
+                  <Bot className="h-4 w-4 shrink-0" />
+                  <span>Fill Remaining Seats With Bots</span>
                 </span>
-                <span className="font-code text-xs uppercase">
-                  {fillEmptySeatsWithBots ? "ON" : "OFF (REAL PLAYERS ONLY)"}
+                <span className="font-code shrink-0 text-xs uppercase">
+                  {fillEmptySeatsWithBots ? "ON" : "OFF"}
                 </span>
               </button>
             </div>
           )}
 
           <div className="mt-6">
-            <span className="block text-sm font-bold uppercase tracking-wider text-[#1A1418]">
+            <span className="block text-xs font-black uppercase tracking-wider text-[#1A1418]">
               Players (Even Teams)
             </span>
-            <div className="mt-2 flex flex-wrap gap-3">
+            <div className="mt-2 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
               {([4, 6, 8, 10] as const).map((count) => (
                 <button
                   key={count}
                   type="button"
                   onClick={() => setPlayerCount(count)}
-                  className={`wc-btn rounded-xl px-4 py-2 font-editorial text-lg font-bold ${
+                  className={`wc-btn rounded-xl px-3 py-2.5 font-editorial text-base sm:text-lg font-bold ${
                     playerCount === count
                       ? "bg-[#F6D860] text-[#1A1418]"
                       : "bg-[#FBF7F0] text-[#1A1418]"
@@ -425,9 +793,9 @@ function JackpotGameContent() {
             type="button"
             disabled={!canStartMultiplayer}
             onClick={startGame}
-            className="wc-btn mt-8 flex w-full items-center justify-center gap-2 rounded-2xl bg-[#1E40AF] py-4 font-editorial text-2xl font-bold text-[#FBF7F0] disabled:cursor-not-allowed disabled:opacity-50"
+            className="wc-btn mt-7 flex w-full items-center justify-center gap-2 rounded-2xl bg-[#1E40AF] py-4 font-editorial text-xl sm:text-2xl font-bold text-[#FBF7F0] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            <Play className="h-5 w-5" />
+            <Play className="h-5 w-5 shrink-0" />
             {room && humanCount < 2 && !fillEmptySeatsWithBots
               ? "Waiting for 2+ Players..."
               : "Start JACKPOT"}
@@ -437,30 +805,35 @@ function JackpotGameContent() {
     );
   }
 
-  const human =
-    game.players.find((p) => p.id === myPlayerId) ??
-    game.players.find((p) => p.seatIndex === mySeatIndex) ??
+  const human: JackpotPlayerLike =
+    game.players.find((p: JackpotPlayerLike) => p.id === myPlayerId) ??
+    game.players.find((p: JackpotPlayerLike) => p.seatIndex === mySeatIndex) ??
     game.players[0];
 
   const isHumanTurn =
     !game.finalWinnerTeamId &&
     game.players[game.currentTurnIndex]?.id === human.id;
   const partners = game.players.filter(
-    (p) => p.teamId === human.teamId && p.id !== human.id
+    (p: JackpotPlayerLike) => p.teamId === human.teamId && p.id !== human.id
   );
-  const opponents = game.players.filter((p) => p.teamId !== human.teamId);
-  const myTeam = game.teams.find((t) => t.id === human.teamId);
+  const opponents = game.players.filter(
+    (p: JackpotPlayerLike) => p.teamId !== human.teamId
+  );
+  const myTeam = game.teams.find(
+    (t: JackpotTeamLike) => t.id === human.teamId
+  );
   const winnerTeam = game.finalWinnerTeamId
-    ? game.teams.find((t) => t.id === game.finalWinnerTeamId)
+    ? game.teams.find((t: JackpotTeamLike) => t.id === game.finalWinnerTeamId)
     : null;
   const myPrivateReveal =
     game.privateReveal && game.privateReveal.viewerId === human.id
       ? game.privateReveal
       : null;
+  const secretCodeEnabled = game.useSecretCode !== false;
 
   const handlePublicDrop = (e: React.FormEvent) => {
     e.preventDefault();
-    const res = postCodeToPublicFeed(game, human.id, codeInput, noteInput);
+    const res = fallbackPostCode(game, human.id, codeInput, noteInput);
     if (res.error) {
       setFeedError(res.error);
       return;
@@ -472,24 +845,23 @@ function JackpotGameContent() {
   };
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-6xl flex-col justify-between px-4 py-4 sm:px-6 sm:py-6">
-      {/* Top Header */}
+    <main className="mx-auto flex min-h-screen w-full max-w-6xl flex-col justify-between px-3 py-4 sm:px-6 sm:py-6">
       <header className="flex flex-wrap items-center justify-between gap-2 border-b-2 border-[#1A1418] pb-3">
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <Link
             href="/"
-            className="wc-btn inline-flex items-center gap-1.5 rounded-xl bg-[#F6D860] px-3 py-1.5 text-sm font-bold"
+            className="wc-btn inline-flex items-center gap-1.5 rounded-xl bg-[#F6D860] px-3 py-1.5 text-xs sm:text-sm font-bold"
           >
-            <ArrowLeft className="h-4 w-4" /> WHOT CLUB
+            <ArrowLeft className="h-4 w-4 shrink-0" /> WHOT CLUB
           </Link>
-          <h1 className="font-editorial text-2xl font-black text-[#1E40AF]">
+          <h1 className="font-editorial text-xl sm:text-2xl font-black text-[#1E40AF]">
             JACKPOT
           </h1>
-          <span className="font-code rounded-full border border-[#1A1418] bg-[#C8B6E2] px-2.5 py-0.5 text-xs font-bold">
-            Goal: J-A-C-K-P-O-T
+          <span className="font-code rounded-full border border-[#1A1418] bg-[#C8B6E2] px-2.5 py-0.5 text-[11px] font-bold">
+            J-A-C-K-P-O-T
           </span>
           {room && (
-            <span className="font-code rounded-full border border-[#1A1418] bg-[#F6D860] px-2.5 py-0.5 text-xs font-black">
+            <span className="font-code rounded-full border border-[#1A1418] bg-[#F6D860] px-2.5 py-0.5 text-[11px] font-black">
               #{room.code}
             </span>
           )}
@@ -498,36 +870,40 @@ function JackpotGameContent() {
         <button
           type="button"
           onClick={() => setShowRulesModal(true)}
-          className="wc-btn inline-flex items-center gap-1.5 rounded-xl bg-[#FBF7F0] px-3 py-1.5 text-sm font-bold"
+          className="wc-btn inline-flex items-center gap-1.5 rounded-xl bg-[#FBF7F0] px-3 py-1.5 text-xs sm:text-sm font-bold"
         >
-          <BookOpen className="h-4 w-4" /> Rules
+          <BookOpen className="h-4 w-4 shrink-0" /> Rules
         </button>
       </header>
 
-      {/* Partner & Shared Team Secret Code Banner */}
       {myTeam && (
-        <section className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-2xl border-2 border-[#1A1418] bg-[#F6D860] px-4 py-2.5 wc-card-shadow">
-          <div className="flex flex-wrap items-center gap-2 text-xs font-black uppercase">
-            <KeyRound className="h-4 w-4 text-[#1A1418]" />
-            <span>{myTeam.name} Shared Secret Code:</span>
-            <span className="font-code rounded-lg border-2 border-[#1A1418] bg-[#FBF7F0] px-2.5 py-0.5 text-sm tracking-widest text-[#1A1418]">
-              {myTeam.secretCode}
-            </span>
-          </div>
+        <section className="mt-3 flex flex-wrap items-center justify-between gap-2.5 rounded-2xl border-2 border-[#1A1418] bg-[#F6D860] px-4 py-2.5 wc-card-shadow">
+          {secretCodeEnabled ? (
+            <div className="flex flex-wrap items-center gap-2 text-xs font-black uppercase">
+              <KeyRound className="h-4 w-4 shrink-0 text-[#1A1418]" />
+              <span>{myTeam.name} Secret Code:</span>
+              <span className="font-code rounded-lg border-2 border-[#1A1418] bg-[#FBF7F0] px-2.5 py-0.5 text-sm tracking-widest text-[#1A1418]">
+                {myTeam.secretCode}
+              </span>
+            </div>
+          ) : (
+            <div className="text-xs font-black uppercase text-[#1A1418]">
+              {myTeam.name} • Secret Code Off
+            </div>
+          )}
           <p className="text-xs font-bold text-[#1A1418]">
             Partner{partners.length === 1 ? "" : "s"}:{" "}
             <strong>
               {partners.length > 0
-                ? partners.map((pt) => pt.name).join(", ")
+                ? partners.map((pt: JackpotPlayerLike) => pt.name).join(", ")
                 : "Awaiting teammate"}
             </strong>
           </p>
         </section>
       )}
 
-      {/* Team J-A-C-K-P-O-T Progress */}
       <section className="my-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
-        {game.teams.map((t) => {
+        {game.teams.map((t: JackpotTeamLike) => {
           const isMine = t.id === human.teamId;
           return (
             <div
@@ -543,11 +919,11 @@ function JackpotGameContent() {
                 </span>
               </div>
               <p className="font-editorial mt-1 text-base font-black tracking-wider text-[#1A1418]">
-                {getJackpotLettersDisplay(t.lettersEarned)}
+                {fallbackLettersDisplay(t.lettersEarned)}
               </p>
-              {isMine && (
+              {isMine && secretCodeEnabled && (
                 <p className="mt-0.5 text-[11px] font-bold text-[#1A1418]/75">
-                  Shared Code: {t.secretCode}
+                  Code: {t.secretCode}
                 </p>
               )}
             </div>
@@ -555,7 +931,6 @@ function JackpotGameContent() {
         })}
       </section>
 
-      {/* Private Two-Card Suspect Reveal (Visible Only to Accuser) */}
       {myPrivateReveal && (
         <section className="my-2 rounded-2xl border-2 border-[#1A1418] bg-[#C8B6E2] p-4 wc-card-shadow">
           <div className="flex items-start justify-between gap-2">
@@ -569,8 +944,8 @@ function JackpotGameContent() {
             </div>
             <button
               type="button"
-              onClick={() => setGame(clearPrivateSuspectReveal(game))}
-              className="wc-btn rounded-lg bg-[#FBF7F0] p-1.5 text-[#1A1418]"
+              onClick={() => setGame(fallbackClearReveal(game))}
+              className="wc-btn shrink-0 rounded-lg bg-[#FBF7F0] p-1.5 text-[#1A1418]"
               aria-label="Close private reveal"
             >
               <X className="h-4 w-4" />
@@ -578,7 +953,7 @@ function JackpotGameContent() {
           </div>
 
           <div className="mt-3 flex flex-wrap items-center gap-3">
-            {myPrivateReveal.shownCards.map((card) => (
+            {myPrivateReveal.shownCards.map((card: WhotCardData) => (
               <div key={card.id} className="flex flex-col items-center">
                 <WhotCard card={card} size="sm" disabled />
                 <span className="mt-1 rounded-full border border-[#1A1418] bg-[#FBF7F0] px-2 py-0.5 text-[10px] font-black uppercase">
@@ -590,13 +965,16 @@ function JackpotGameContent() {
         </section>
       )}
 
-      {/* Table Seats */}
       <section className="my-2 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
-        {game.players.map((p, idx) => {
+        {game.players.map((p: JackpotPlayerLike, idx: number) => {
           const isTurn =
             game.currentTurnIndex === idx && !game.finalWinnerTeamId;
           const isMe = p.id === human.id;
           const isTeammate = p.teamId === human.teamId && !isMe;
+          const playerTeam = game.teams.find(
+            (tm: JackpotTeamLike) => tm.id === p.teamId
+          );
+
           return (
             <div
               key={p.id}
@@ -611,211 +989,117 @@ function JackpotGameContent() {
               }`}
             >
               <div className="flex items-center justify-between gap-1">
-                <span className="truncate text-sm font-bold">
+                <span className="truncate text-xs sm:text-sm font-bold">
                   {p.name}{" "}
                   {isMe
                     ? "(You)"
                     : isTeammate
                     ? "(Partner)"
-                    : !p.isHuman
-                    ? "(Bot)"
-                    : ""}
+                    : `(${playerTeam?.name ?? "Opp"})`}
                 </span>
-                <span className="rounded-full border border-[#1A1418] bg-[#FBF7F0] px-2 py-0.5 text-[10px] font-black uppercase">
-                  {p.teamId.replace("team-", "T")}
+                <span className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-[#1A1418] bg-[#5A142A] px-2 py-0.5 text-xs font-bold text-[#FBF7F0]">
+                  <Layers className="h-3 w-3 text-[#F6D860]" /> {p.hand.length}
                 </span>
               </div>
-              <div className="mt-2 flex items-center justify-between text-xs">
-                <span className="inline-flex items-center gap-1 font-bold">
-                  <Layers className="h-3.5 w-3.5" /> {p.hand.length} cards
-                </span>
-                <span className="font-code text-[11px]">
-                  Suspects: {p.suspectLeft}
-                </span>
-              </div>
+              <p className="mt-1 text-[11px] font-semibold text-[#1A1418]/75">
+                {isTurn ? "Passing turn" : `Suspects left: ${p.suspectLeft}`}
+              </p>
             </div>
           );
         })}
       </section>
 
-      {/* Status + Actions + Public Code Feed */}
-      <section className="my-3 grid grid-cols-1 gap-4 lg:grid-cols-3">
-        {/* Call JACKPOT for Partner & Suspect Opponent */}
-        <div className="flex flex-col justify-between rounded-3xl border-2 border-[#1A1418] bg-[#FBF7F0] p-4 wc-card-shadow">
-          <p className="rounded-xl border border-[#1A1418] bg-[#F3ECE0] px-3 py-2 text-xs font-bold">
-            {game.statusMessage}
-          </p>
+      <section className="my-2 flex flex-col gap-3 rounded-2xl border-2 border-[#1A1418] bg-[#FBF7F0] p-4 wc-card-shadow">
+        <p className="text-xs sm:text-sm font-bold text-[#1A1418]">
+          {game.statusMessage}
+        </p>
 
+        <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="button"
-            disabled={
-              partners.length === 0 || Boolean(game.finalWinnerTeamId)
-            }
-            onClick={() => setGame(callJackpot(game, human.id))}
-            className="wc-btn mt-3 w-full rounded-xl bg-[#F6D860] py-2.5 font-editorial text-xl font-black text-[#1A1418] disabled:opacity-50"
+            disabled={Boolean(game.finalWinnerTeamId)}
+            onClick={() => setGame(fallbackCallJackpot(game, human.id))}
+            className="wc-btn rounded-xl bg-[#C81D3B] px-4 py-2 text-xs sm:text-sm font-black uppercase text-[#FBF7F0] disabled:opacity-50"
           >
-            {canCallJackpot(game, human.id)
-              ? "Call JACKPOT for Partner!"
-              : "Call JACKPOT for Partner"}
+            Call JACKPOT (Partner)
           </button>
 
-          <div className="mt-3 border-t border-[#1A1418]/20 pt-3">
-            <span className="inline-flex items-center gap-1 text-[11px] font-black uppercase">
-              <ShieldAlert className="h-3.5 w-3.5 text-[#C81D3B]" /> SUSPECT
-              Opponent ({human.suspectLeft} left)
-            </span>
-            <div className="mt-1.5 flex gap-2">
-              <select
-                value={suspectTargetId}
-                onChange={(e) => setSuspectTargetId(e.target.value)}
-                className="w-full rounded-xl border-2 border-[#1A1418] bg-[#F3ECE0] px-2.5 py-1.5 text-xs font-bold"
-              >
-                <option value="">Target opponent...</option>
-                {opponents.map((opp) => (
-                  <option key={opp.id} value={opp.id}>
-                    {opp.name}
-                  </option>
-                ))}
-              </select>
-              <button
-                type="button"
-                disabled={!suspectTargetId || human.suspectLeft <= 0}
-                onClick={() => {
-                  if (!suspectTargetId) return;
-                  setGame(callSuspect(game, human.id, suspectTargetId));
-                  setSuspectTargetId("");
-                }}
-                className="wc-btn shrink-0 rounded-xl bg-[#C81D3B] px-3 py-1.5 text-xs font-black uppercase text-[#FBF7F0] disabled:opacity-50"
-              >
-                Suspect
-              </button>
-            </div>
-          </div>
-        </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              value={suspectTargetId || opponents[0]?.id || ""}
+              onChange={(e) => setSuspectTargetId(e.target.value)}
+              disabled={Boolean(game.finalWinnerTeamId) || opponents.length === 0}
+              className="rounded-xl border-2 border-[#1A1418] bg-[#F3ECE0] px-3 py-2 text-xs font-bold text-[#1A1418]"
+            >
+              {opponents.map((opp: JackpotPlayerLike) => (
+                <option key={opp.id} value={opp.id}>
+                  Suspect {opp.name} ({opp.suspectLeft} left)
+                </option>
+              ))}
+            </select>
 
-        {/* Public 4-Digit Code Drop */}
-        <div className="flex flex-col justify-between rounded-3xl border-2 border-[#1A1418] bg-[#F3ECE0] p-4 wc-card-shadow">
-          <div>
-            <span className="inline-flex items-center gap-1 text-xs font-black uppercase">
-              <MessageSquarePlus className="h-3.5 w-3.5" /> Public Code Drop
-            </span>
-            {myTeam && (
-              <p className="mt-0.5 text-[11px] text-[#1A1418]/70">
-                Your {myTeam.name} shared code is{" "}
-                <strong>{myTeam.secretCode}</strong>
-              </p>
-            )}
-
-            <form onSubmit={handlePublicDrop} className="mt-2 space-y-2">
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  maxLength={4}
-                  value={codeInput}
-                  onChange={(e) =>
-                    setCodeInput(e.target.value.replace(/\D/g, "").slice(0, 4))
-                  }
-                  placeholder="4-digit code"
-                  className="font-code w-28 rounded-xl border-2 border-[#1A1418] bg-[#FBF7F0] px-3 py-1.5 text-xs font-bold"
-                />
-                <input
-                  type="text"
-                  value={noteInput}
-                  onChange={(e) => setNoteInput(e.target.value)}
-                  placeholder="Optional note..."
-                  className="w-full rounded-xl border-2 border-[#1A1418] bg-[#FBF7F0] px-3 py-1.5 text-xs font-bold"
-                />
-              </div>
-
-              {feedError && (
-                <p className="text-[11px] font-bold text-[#C81D3B]">
-                  {feedError}
-                </p>
-              )}
-
-              <button
-                type="submit"
-                className="wc-btn w-full rounded-xl bg-[#1E40AF] py-2 text-xs font-black uppercase text-[#FBF7F0]"
-              >
-                Post to Public Feed
-              </button>
-            </form>
-          </div>
-        </div>
-
-        {/* Live Public Feed */}
-        <div className="flex flex-col rounded-3xl border-2 border-[#1A1418] bg-[#F4C2C9] p-4 wc-card-shadow">
-          <span className="text-xs font-black uppercase">
-            Table Feed ({game.publicFeed.length})
-          </span>
-          <div className="mt-2 max-h-36 space-y-1.5 overflow-y-auto pr-1">
-            {game.publicFeed.length === 0 ? (
-              <p className="text-xs text-[#1A1418]/70">
-                No code drops yet.
-              </p>
-            ) : (
-              game.publicFeed.map((item) => (
-                <div
-                  key={item.id}
-                  className="rounded-xl border border-[#1A1418] bg-[#FBF7F0] px-3 py-1.5 text-xs"
-                >
-                  <div className="flex items-center justify-between font-bold">
-                    <span>
-                      {item.senderName} ({item.senderTeamName})
-                    </span>
-                    <span className="font-code rounded bg-[#F6D860] px-1.5 py-0.5 text-[11px] font-black">
-                      {item.code}
-                    </span>
-                  </div>
-                  {item.note && (
-                    <p className="mt-0.5 text-[11px] text-[#1A1418]/80">
-                      {item.note}
-                    </p>
-                  )}
-                </div>
-              ))
-            )}
+            <button
+              type="button"
+              disabled={
+                Boolean(game.finalWinnerTeamId) ||
+                human.suspectLeft <= 0 ||
+                opponents.length === 0
+              }
+              onClick={() => {
+                const target = suspectTargetId || opponents[0]?.id;
+                if (target) {
+                  setGame(fallbackCallSuspect(game, human.id, target));
+                }
+              }}
+              className="wc-btn inline-flex items-center gap-1.5 rounded-xl bg-[#F4C2C9] px-3.5 py-2 text-xs font-black uppercase text-[#1A1418] disabled:opacity-50"
+            >
+              <ShieldAlert className="h-3.5 w-3.5" /> SUSPECT
+            </button>
           </div>
         </div>
       </section>
 
-      {/* Human Hand — Tap a Card to Pass Clockwise */}
-      <section className="mt-2 rounded-3xl border-2 border-[#1A1418] bg-[#F3ECE0] p-4 wc-card-shadow">
+      <section className="my-2 rounded-3xl border-2 border-[#1A1418] bg-[#F3ECE0] p-4 wc-card-shadow">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs sm:text-sm font-bold">
+            {human.name}&apos;s Cards ({human.hand.length}) —{" "}
+            {isHumanTurn
+              ? "Click 1 card to pass clockwise"
+              : "Wait for your turn to pass"}
+          </span>
+
           <div className="flex items-center gap-2">
-            <span className="text-sm font-bold">
-              {human.name}&apos;s Hand ({human.hand.length}) •{" "}
-              {isHumanTurn ? "Tap a card to pass clockwise" : "Wait for turn"}
-            </span>
+            <button
+              type="button"
+              onClick={() => setPeekTwoCards((prev) => !prev)}
+              className="wc-btn inline-flex items-center gap-1 rounded-xl bg-[#FBF7F0] px-3 py-1 text-xs font-bold"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              {peekTwoCards ? "Hide Peek" : "Peek 2"}
+            </button>
             {isHumanTurn && (
               <span className="rounded-full bg-[#1E40AF] px-3 py-0.5 text-xs font-bold text-[#FBF7F0]">
                 Your Turn
               </span>
             )}
           </div>
-
-          <button
-            type="button"
-            onClick={() => setPeekTwoCards((prev) => !prev)}
-            className="wc-btn inline-flex items-center gap-1.5 rounded-xl bg-[#C8B6E2] px-3 py-1.5 text-xs font-bold"
-          >
-            <Eye className="h-3.5 w-3.5" />
-            {peekTwoCards ? "Show All Cards" : "Peek First 2 Cards"}
-          </button>
         </div>
 
-        <div className="flex items-end gap-2.5 overflow-x-auto pb-2 pt-3">
-          {human.hand.map((card, idx) => {
+        <div className="flex items-end gap-2.5 overflow-x-auto pb-2 pt-2">
+          {human.hand.map((card: WhotCardData, idx: number) => {
             const hiddenByPeek = peekTwoCards && idx >= 2;
             return (
-              <div key={card.id}>
+              <div
+                key={card.id}
+                className={isHumanTurn && !hiddenByPeek ? "" : "opacity-80"}
+              >
                 <WhotCard
-                  card={card}
+                  card={{ ...card, number: 0 }}
                   faceDown={hiddenByPeek}
-                  size="md"
+                  size="sm"
                   disabled={!isHumanTurn || hiddenByPeek}
                   onClick={() =>
-                    setGame(passCardClockwise(game, human.id, card.id))
+                    setGame(fallbackPassCard(game, human.id, card.id))
                   }
                 />
               </div>
@@ -824,34 +1108,84 @@ function JackpotGameContent() {
         </div>
       </section>
 
-      {/* Rules Modal */}
+      {secretCodeEnabled && (
+        <section className="mt-2 rounded-2xl border-2 border-[#1A1418] bg-[#FBF7F0] p-4">
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-black uppercase tracking-wider text-[#1A1418]">
+              Public 4-Digit Code Feed
+            </h2>
+            <span className="text-[11px] font-semibold text-[#1A1418]/65">
+              Optional table chatter
+            </span>
+          </div>
+
+          <form
+            onSubmit={handlePublicDrop}
+            className="mt-2.5 flex flex-col gap-2 sm:flex-row"
+          >
+            <input
+              type="text"
+              maxLength={4}
+              value={codeInput}
+              onChange={(e) =>
+                setCodeInput(e.target.value.replace(/\D/g, "").slice(0, 4))
+              }
+              placeholder="4-digit code"
+              className="font-code w-full rounded-xl border-2 border-[#1A1418] bg-[#F3ECE0] px-3 py-2 text-sm font-black tracking-widest sm:w-36"
+            />
+            <input
+              type="text"
+              maxLength={60}
+              value={noteInput}
+              onChange={(e) => setNoteInput(e.target.value)}
+              placeholder="Optional note (e.g. checking shape)"
+              className="flex-1 rounded-xl border-2 border-[#1A1418] bg-[#F3ECE0] px-3 py-2 text-xs font-bold"
+            />
+            <button
+              type="submit"
+              className="wc-btn inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#1A1418] px-4 py-2 text-xs font-bold text-[#FBF7F0]"
+            >
+              <MessageSquarePlus className="h-3.5 w-3.5" /> Post Code
+            </button>
+          </form>
+
+          {feedError && (
+            <p className="mt-2 text-xs font-bold text-[#C81D3B]">{feedError}</p>
+          )}
+
+          {game.publicFeed.length > 0 && (
+            <div className="mt-3 max-h-36 space-y-1.5 overflow-y-auto">
+              {game.publicFeed.map((item: PublicCodeDropLike) => (
+                <div
+                  key={item.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#1A1418]/30 bg-[#F3ECE0] px-3 py-1.5 text-xs"
+                >
+                  <span>
+                    <strong>{item.senderName}</strong> ({item.senderTeamName})
+                    {item.note ? ` — ${item.note}` : ""}
+                  </span>
+                  <span className="font-code font-black">
+                    {item.code} · {item.timestamp}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
       {showRulesModal && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1A1418]/60 p-4">
           <div className="w-full max-w-md rounded-3xl border-2 border-[#1A1418] bg-[#FBF7F0] p-6 wc-card-shadow">
-            <h2 className="font-editorial text-2xl font-black">
-              JACKPOT Rules
-            </h2>
+            <h2 className="font-editorial text-2xl font-black">JACKPOT Rules</h2>
             <ul className="mt-4 space-y-2 text-sm">
+              <li>• Teams of 2 race to spell <strong>J-A-C-K-P-O-T</strong> (7 letters).</li>
+              <li>• Pass 1 card clockwise around the table (shapes only).</li>
               <li>
-                • <strong>Shapes Only:</strong> Matches use shapes only—no
-                numbers.
+                • Call <strong>JACKPOT</strong> when your partner holds 4 of the same shape (+1 letter, refreshes partner&apos;s hand &amp; team code). False call costs 1 letter.
               </li>
               <li>
-                • <strong>Partner JACKPOT & J-A-C-K-P-O-T:</strong> Call
-                JACKPOT for your partner when they have 4 matching shapes to
-                advance <strong>J-A-C-K-P-O-T</strong> and refresh{" "}
-                <strong>only your partner&apos;s</strong> cards. Calling early
-                minuses a letter. First to <strong>T</strong> wins.
-              </li>
-              <li>
-                • <strong>SUSPECT (Opponents Only):</strong> Suspect an
-                opponent to privately view 2 cards of their shapes. If they
-                cannot show two different shapes,{" "}
-                <strong>only that player&apos;s</strong> cards refresh.
-              </li>
-              <li>
-                • <strong>Public Code Drop:</strong> Post 4-digit codes and notes
-                to the shared table feed.
+                • Use <strong>SUSPECT</strong> (3 per match) on an opponent to inspect 2 cards of different shapes—or refresh their hand if they cannot show 2 different shapes.
               </li>
             </ul>
             <button
@@ -865,42 +1199,30 @@ function JackpotGameContent() {
         </div>
       )}
 
-      {/* Final Winner Modal (First to T) */}
       {winnerTeam && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1A1418]/65 p-4">
           <div className="w-full max-w-sm rounded-3xl border-2 border-[#1A1418] bg-[#F6D860] p-8 text-center wc-card-shadow">
-            <h2 className="font-editorial text-4xl font-black text-[#1A1418]">
+            <h2 className="font-editorial text-3xl sm:text-4xl font-black text-[#1A1418]">
               {winnerTeam.name} Wins!
             </h2>
-            <p className="mt-1 font-code text-sm font-black uppercase">
-              {getJackpotLettersDisplay(winnerTeam.lettersEarned)}
+            <p className="mt-2 text-xs font-bold text-[#1A1418]/80">
+              {game.winReason || "Completed J-A-C-K-P-O-T"}
             </p>
-            {game.winReason && (
-              <p className="mt-2 text-xs font-bold text-[#1A1418]/85">
-                {game.winReason}
-              </p>
-            )}
-            <button
-              type="button"
-              onClick={() => {
-                const fresh = buildFreshMatch(normalizeEvenCount(playerCount));
-                skipNextSyncRef.current = true;
-                setGame(fresh);
-                setPeekTwoCards(false);
-                if (roomCode) {
-                  void updateRoomGameState(roomCode, fresh);
-                }
-              }}
-              className="wc-btn mt-6 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[#1E40AF] py-3.5 font-bold text-[#FBF7F0]"
-            >
-              <RotateCcw className="h-4 w-4" /> Play New Match
-            </button>
-            <Link
-              href="/"
-              className="mt-3 inline-block text-xs font-bold underline"
-            >
-              Return to WHOT CLUB
-            </Link>
+            <div className="mt-6 flex flex-col gap-2.5">
+              <button
+                type="button"
+                onClick={startGame}
+                className="wc-btn inline-flex w-full items-center justify-center gap-1.5 rounded-2xl bg-[#1E40AF] py-3 text-sm font-bold text-[#FBF7F0]"
+              >
+                <RotateCcw className="h-4 w-4" /> Play Again
+              </button>
+              <Link
+                href="/"
+                className="wc-btn inline-block w-full rounded-2xl bg-[#C81D3B] py-3 text-sm font-bold text-[#FBF7F0]"
+              >
+                Return to WHOT CLUB
+              </Link>
+            </div>
           </div>
         </div>
       )}

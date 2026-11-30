@@ -33,6 +33,77 @@ const REGULAR_SHAPES: Exclude<CardShape, "whot">[] = [
   "star",
 ];
 
+function isActiveWhotState(raw: unknown): raw is WhotGameState {
+  return Boolean(
+    raw &&
+      typeof raw === "object" &&
+      Array.isArray((raw as WhotGameState).players) &&
+      Array.isArray((raw as WhotGameState).discardPile)
+  );
+}
+
+function mergeRoomParticipantsIntoWhot(
+  state: WhotGameState,
+  room: GameRoom
+): WhotGameState {
+  if (!room.participants || room.participants.length === 0) return state;
+
+  const updatedPlayers = [...state.players];
+  let changed = false;
+
+  room.participants.forEach((part, pIdx) => {
+    const desiredSeat =
+      typeof part.seatIndex === "number" ? part.seatIndex : pIdx;
+
+    const existingByIdIdx = updatedPlayers.findIndex((pl) => pl.id === part.id);
+    if (existingByIdIdx !== -1) {
+      const current = updatedPlayers[existingByIdIdx];
+      if (
+        current.name !== part.name ||
+        current.seatIndex !== desiredSeat ||
+        !current.isHuman
+      ) {
+        updatedPlayers[existingByIdIdx] = {
+          ...current,
+          name: part.name,
+          seatIndex: desiredSeat,
+          isHuman: true,
+        };
+        changed = true;
+      }
+      return;
+    }
+
+    let targetIdx = updatedPlayers.findIndex(
+      (pl) => !pl.isHuman && pl.seatIndex === desiredSeat
+    );
+    if (targetIdx === -1) {
+      targetIdx = updatedPlayers.findIndex((pl) => !pl.isHuman);
+    }
+
+    if (targetIdx !== -1) {
+      updatedPlayers[targetIdx] = {
+        ...updatedPlayers[targetIdx],
+        id: part.id,
+        name: part.name,
+        seatIndex: desiredSeat,
+        isHuman: true,
+      };
+      changed = true;
+    }
+  });
+
+  if (!changed) return state;
+
+  return {
+    ...state,
+    players: updatedPlayers,
+    statusMessage: `${
+      room.participants[room.participants.length - 1]?.name ?? "A player"
+    } joined the table.`,
+  };
+}
+
 function WhotGameContent() {
   const searchParams = useSearchParams();
   const roomCode = searchParams.get("room")?.trim().toUpperCase() || null;
@@ -75,9 +146,9 @@ function WhotGameContent() {
         if (!active) return;
         if (found) {
           setRoom(found);
-          if (found.gameState && typeof found.gameState === "object") {
+          if (isActiveWhotState(found.gameState)) {
             skipNextSyncRef.current = true;
-            setGame(found.gameState as WhotGameState);
+            setGame(mergeRoomParticipantsIntoWhot(found.gameState, found));
           }
         }
       })
@@ -88,9 +159,9 @@ function WhotGameContent() {
     const unsubscribe = subscribeToRoom(roomCode, (updated) => {
       if (!active) return;
       setRoom(updated);
-      if (updated.gameState && typeof updated.gameState === "object") {
+      if (isActiveWhotState(updated.gameState)) {
         skipNextSyncRef.current = true;
-        setGame(updated.gameState as WhotGameState);
+        setGame(mergeRoomParticipantsIntoWhot(updated.gameState, updated));
       }
     });
 
@@ -116,7 +187,8 @@ function WhotGameContent() {
   }, [room, myPlayerId]);
 
   const humanCount = room?.participants.length ?? 0;
-  const canStartMultiplayer = !roomCode || humanCount >= 2 || fillEmptySeatsWithBots;
+  const canStartMultiplayer =
+    !roomCode || humanCount >= 2 || fillEmptySeatsWithBots;
 
   const startGame = () => {
     const humanParticipants: WhotGameParticipantInput[] =

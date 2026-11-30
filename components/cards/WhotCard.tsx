@@ -108,6 +108,7 @@ export default function WhotCard({
   }
 
   const accent = SHAPE_ACCENT[card.shape];
+  const showNumber = card.number > 0;
 
   return (
     <button
@@ -124,12 +125,16 @@ export default function WhotCard({
     >
       <div className="flex h-full w-full flex-col justify-between rounded-lg border border-[#1A1418]/15 px-1.5 py-1">
         <div className="flex items-center justify-between leading-none">
-          <span
-            className="font-editorial text-xs sm:text-sm md:text-base font-black"
-            style={{ color: accent }}
-          >
-            {card.number}
-          </span>
+          {showNumber ? (
+            <span
+              className="font-editorial text-xs sm:text-sm md:text-base font-black"
+              style={{ color: accent }}
+            >
+              {card.number}
+            </span>
+          ) : (
+            <span />
+          )}
           <ShapeGlyph shape={card.shape} className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
         </div>
 
@@ -138,12 +143,16 @@ export default function WhotCard({
         </div>
 
         <div className="flex rotate-180 items-center justify-between leading-none">
-          <span
-            className="font-editorial text-xs sm:text-sm md:text-base font-black"
-            style={{ color: accent }}
-          >
-            {card.number}
-          </span>
+          {showNumber ? (
+            <span
+              className="font-editorial text-xs sm:text-sm md:text-base font-black"
+              style={{ color: accent }}
+            >
+              {card.number}
+            </span>
+          ) : (
+            <span />
+          )}
           <ShapeGlyph shape={card.shape} className="h-3 w-3 sm:h-3.5 sm:w-3.5" />
         </div>
       </div>

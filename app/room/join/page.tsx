@@ -25,9 +25,20 @@ function JoinRoomContent() {
   useEffect(() => {
     const queryCode = searchParams.get("code");
     if (!queryCode) return;
-    const upper = queryCode.toUpperCase();
+    const upper = queryCode
+      .toUpperCase()
+      .replace(/[^A-Z0-9]/g, "")
+      .slice(0, 6);
     setRoomCode(upper);
-    getGameRoom(upper).then((found) => setPreviewRoom(found));
+    setError("");
+
+    if (upper.length === 6) {
+      getGameRoom(upper).then((found) => {
+        setPreviewRoom(found);
+      });
+    } else {
+      setPreviewRoom(null);
+    }
   }, [searchParams]);
 
   const activeWatchCode = joinedRoom?.code || previewRoom?.code || null;
@@ -35,14 +46,14 @@ function JoinRoomContent() {
   useEffect(() => {
     if (!activeWatchCode) return;
     return subscribeToRoom(activeWatchCode, (updated) => {
-      if (joinedRoom && updated.code === joinedRoom.code) {
-        setJoinedRoom(updated);
-      }
-      if (previewRoom && updated.code === previewRoom.code) {
-        setPreviewRoom(updated);
-      }
+      setJoinedRoom((prev) =>
+        prev && prev.code === updated.code ? updated : prev
+      );
+      setPreviewRoom((prev) =>
+        prev && prev.code === updated.code ? updated : prev
+      );
     });
-  }, [activeWatchCode, joinedRoom, previewRoom]);
+  }, [activeWatchCode]);
 
   const handleCodeChange = async (val: string) => {
     const clean = val.toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
@@ -84,6 +95,7 @@ function JoinRoomContent() {
         <div className="mb-6 flex items-center justify-between">
           <Link
             href="/"
+            onClick={() => setJoinedRoom(null)}
             className="inline-flex items-center gap-2 font-bold text-[#1A1418] hover:underline"
           >
             <ArrowLeft className="h-4 w-4" /> WHOT CLUB
@@ -168,6 +180,7 @@ function JoinRoomContent() {
               type="text"
               maxLength={6}
               required
+              autoComplete="off"
               value={roomCode}
               onChange={(e) => handleCodeChange(e.target.value)}
               placeholder="e.g. A7K9P2"
@@ -196,6 +209,7 @@ function JoinRoomContent() {
             <input
               type="text"
               required
+              autoComplete="off"
               value={playerName}
               onChange={(e) => setPlayerName(e.target.value)}
               placeholder="Enter your display name"
