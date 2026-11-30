@@ -3,7 +3,7 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { ArrowLeft, BookOpen, Layers } from "lucide-react";
+import { ArrowLeft, BookOpen, Bot, Layers, Play, Users } from "lucide-react";
 import WhotCard from "@/components/cards/WhotCard";
 import { CardShape } from "@/types/game";
 import {
@@ -35,10 +35,14 @@ const REGULAR_SHAPES: Exclude<CardShape, "whot">[] = [
 
 function WhotGameContent() {
   const searchParams = useSearchParams();
-  const roomCode = searchParams.get("room")?.toUpperCase() || null;
+  const roomCode = searchParams.get("room")?.trim().toUpperCase() || null;
 
   const [myPlayerId, setMyPlayerId] = useState<string>("player-local");
   const [room, setRoom] = useState<GameRoom | null>(null);
+  const [loadingRoom, setLoadingRoom] = useState<boolean>(Boolean(roomCode));
+  const [fillEmptySeatsWithBots, setFillEmptySeatsWithBots] =
+    useState<boolean>(false);
+
   const [rules, setRules] = useState<WhotHouseRules>({
     startingHandSize: 6,
     holdOn: true,
@@ -56,19 +60,30 @@ function WhotGameContent() {
     setMyPlayerId(getOrCreatePlayerId());
   }, []);
 
-  // Load room & restore any in-progress gameState
+  // Load room & restore any in-progress gameState, plus subscribe to live updates
   useEffect(() => {
-    if (!roomCode) return;
-    let active = true;
+    if (!roomCode) {
+      setLoadingRoom(false);
+      return;
+    }
 
-    getGameRoom(roomCode).then((found) => {
-      if (!active || !found) return;
-      setRoom(found);
-      if (found.gameState && typeof found.gameState === "object") {
-        skipNextSyncRef.current = true;
-        setGame(found.gameState as WhotGameState);
-      }
-    });
+    let active = true;
+    setLoadingRoom(true);
+
+    getGameRoom(roomCode)
+      .then((found) => {
+        if (!active) return;
+        if (found) {
+          setRoom(found);
+          if (found.gameState && typeof found.gameState === "object") {
+            skipNextSyncRef.current = true;
+            setGame(found.gameState as WhotGameState);
+          }
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingRoom(false);
+      });
 
     const unsubscribe = subscribeToRoom(roomCode, (updated) => {
       if (!active) return;
@@ -100,6 +115,9 @@ function WhotGameContent() {
     return getMySeatIndex(room, myPlayerId);
   }, [room, myPlayerId]);
 
+  const humanCount = room?.participants.length ?? 0;
+  const canStartMultiplayer = !roomCode || humanCount >= 2 || fillEmptySeatsWithBots;
+
   const startGame = () => {
     const humanParticipants: WhotGameParticipantInput[] =
       room && room.participants.length > 0
@@ -110,11 +128,11 @@ function WhotGameContent() {
           }))
         : [{ id: myPlayerId, name: "You", seatIndex: 0 }];
 
-    // Only fill with bots if playing solo or when room explicitly has fewer than 2 players
-    const targetCount =
-      humanParticipants.length === 1
-        ? Math.max(3, Math.min(room?.maxPlayers ?? 3, 4))
-        : humanParticipants.length;
+    const maxSeats = room?.maxPlayers ?? 4;
+    const shouldAddBots = !roomCode || fillEmptySeatsWithBots;
+    const targetCount = shouldAddBots
+      ? Math.max(humanParticipants.length, Math.min(maxSeats, 4))
+      : humanParticipants.length;
 
     const botPool = [
       "Amara (Bot)",
@@ -124,9 +142,9 @@ function WhotGameContent() {
       "Tobi (Bot)",
     ];
 
-    const seats: (WhotGameParticipantInput & { isBot?: boolean })[] = [
-      ...humanParticipants,
-    ];
+    const seats: (WhotGameParticipantInput & { isBot?: boolean })[] =
+      humanParticipants.map((hp) => ({ ...hp, isBot: false }));
+
     let botIdx = 0;
     while (seats.length < targetCount) {
       const candidate = botPool[botIdx % botPool.length];
@@ -147,13 +165,14 @@ function WhotGameContent() {
       isHuman: !seats[idx]?.isBot,
     }));
 
+    skipNextSyncRef.current = true;
     setGame(fresh);
     if (roomCode) {
       void updateRoomGameState(roomCode, fresh);
     }
   };
 
-  // Simulated opponent turn logic for bot seats (owned by seat 0 / host)
+  // Simulated opponent turn logic for bot seats only (owned by seat 0 / host)
   useEffect(() => {
     if (!game || game.winner || game.awaitingShapeChoice) return;
     if (mySeatIndex !== 0) return;
@@ -205,7 +224,15 @@ function WhotGameContent() {
     return () => clearTimeout(timer);
   }, [game, mySeatIndex]);
 
-  // Pre-match house rules setup
+  if (loadingRoom) {
+    return (
+      <main className="flex min-h-screen items-center justify-center font-bold">
+        Loading room #{roomCode}...
+      </main>
+    );
+  }
+
+  // Pre-match lobby & house rules setup
   if (!game) {
     return (
       <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-5 py-10">
@@ -217,7 +244,7 @@ function WhotGameContent() {
             <ArrowLeft className="h-4 w-4" /> WHOT CLUB
           </Link>
           <span className="rounded-full border border-[#1A1418] bg-[#F4C2C9] px-3 py-1 text-xs font-bold uppercase">
-            {room ? `Room #${room.code}` : "Simulated Opponents"}
+            {room ? `Room #${room.code}` : "Solo Table"}
           </span>
         </div>
 
@@ -226,14 +253,69 @@ function WhotGameContent() {
             WHOT
           </h1>
 
+          {/* Live Seated Players List */}
           {room && (
-            <p className="mt-2 text-xs font-bold text-[#1A1418]/80">
-              Seated players:{" "}
-              {room.participants
-                .map((p, idx) => `${p.name} (Seat ${p.seatIndex ?? idx})`)
-                .join(", ")}{" "}
-              ({room.participants.length}/{room.maxPlayers})
-            </p>
+            <div className="mt-4 rounded-2xl border-2 border-[#1A1418] bg-[#F3ECE0] p-4">
+              <div className="flex items-center justify-between text-xs font-black uppercase">
+                <span className="inline-flex items-center gap-1.5">
+                  <Users className="h-4 w-4" /> Real Players in Room (
+                  {room.participants.length}/{room.maxPlayers})
+                </span>
+                <span className="font-code">#{room.code}</span>
+              </div>
+
+              <div className="mt-2.5 space-y-1.5">
+                {room.participants.map((p, idx) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between rounded-xl border border-[#1A1418] bg-[#FBF7F0] px-3.5 py-2 text-sm font-bold"
+                  >
+                    <span>
+                      {p.name}{" "}
+                      {p.id === myPlayerId && (
+                        <span className="text-xs font-semibold text-[#1E40AF]">
+                          (You)
+                        </span>
+                      )}
+                    </span>
+                    <span className="rounded-full bg-[#F6D860] px-2.5 py-0.5 text-[11px] font-black uppercase">
+                      Seat {(p.seatIndex ?? idx) + 1}
+                      {p.isHost ? " · Host" : ""}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {room.participants.length < 2 && (
+                <p className="mt-2.5 text-xs font-semibold text-[#1A1418]/75">
+                  Waiting for another player to join with code{" "}
+                  <strong className="font-code">{room.code}</strong>, or toggle
+                  bots below if you want to practice solo.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Optional Bots Toggle for Room Play */}
+          {room && (
+            <div className="mt-5">
+              <button
+                type="button"
+                onClick={() => setFillEmptySeatsWithBots((prev) => !prev)}
+                className={`flex w-full items-center justify-between rounded-xl border-2 border-[#1A1418] px-4 py-3 text-left text-sm font-bold transition-colors ${
+                  fillEmptySeatsWithBots
+                    ? "bg-[#F6D860] text-[#1A1418]"
+                    : "bg-[#F3ECE0] text-[#1A1418]"
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Bot className="h-4 w-4" /> Fill Remaining Seats With Bots
+                </span>
+                <span className="font-code text-xs uppercase">
+                  {fillEmptySeatsWithBots ? "ON" : "OFF (REAL PLAYERS ONLY)"}
+                </span>
+              </button>
+            </div>
           )}
 
           {/* Starting hand size */}
@@ -299,10 +381,14 @@ function WhotGameContent() {
 
           <button
             type="button"
+            disabled={!canStartMultiplayer}
             onClick={startGame}
-            className="wc-btn mt-8 w-full rounded-2xl bg-[#C81D3B] py-4 font-editorial text-2xl font-bold text-[#FBF7F0]"
+            className="wc-btn mt-8 flex w-full items-center justify-center gap-2 rounded-2xl bg-[#C81D3B] py-4 font-editorial text-2xl font-bold text-[#FBF7F0] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Start WHOT
+            <Play className="h-5 w-5" />
+            {room && humanCount < 2 && !fillEmptySeatsWithBots
+              ? "Waiting for 2+ Players..."
+              : "Start WHOT"}
           </button>
         </section>
       </main>
@@ -358,10 +444,11 @@ function WhotGameContent() {
       </header>
 
       {/* Opponents Row */}
-      <section className="my-3 grid grid-cols-2 gap-3 sm:grid-cols-3">
+      <section className="my-3 grid grid-cols-1 gap-3 sm:grid-cols-2 md:grid-cols-3">
         {opponents.map((opp) => {
           const oppActualIndex = game.players.findIndex((p) => p.id === opp.id);
-          const isTurn = game.currentPlayerIndex === oppActualIndex && !game.winner;
+          const isTurn =
+            game.currentPlayerIndex === oppActualIndex && !game.winner;
           return (
             <div
               key={opp.id}
@@ -372,7 +459,7 @@ function WhotGameContent() {
               <div>
                 <p className="text-sm font-bold">{opp.name}</p>
                 <p className="text-xs text-[#1A1418]/70">
-                  {isTurn ? "Playing..." : "Waiting"}
+                  {isTurn ? "Playing..." : opp.isHuman ? "Player" : "Bot"}
                 </p>
               </div>
               <div className="flex items-center gap-1.5 rounded-xl border border-[#1A1418] bg-[#5A142A] px-3 py-1.5 text-[#FBF7F0]">

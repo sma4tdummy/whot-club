@@ -6,12 +6,15 @@ import { useSearchParams } from "next/navigation";
 import {
   ArrowLeft,
   BookOpen,
+  Bot,
   Eye,
   KeyRound,
   Layers,
   MessageSquarePlus,
+  Play,
   RotateCcw,
   ShieldAlert,
+  Users,
 } from "lucide-react";
 import WhotCard from "@/components/cards/WhotCard";
 import {
@@ -117,10 +120,14 @@ function mergeRoomParticipantsIntoGame(
 
 function JackpotGameContent() {
   const searchParams = useSearchParams();
-  const roomCode = searchParams.get("room")?.toUpperCase() || null;
+  const roomCode = searchParams.get("room")?.trim().toUpperCase() || null;
 
   const [myPlayerId, setMyPlayerId] = useState<string>("player-local");
   const [room, setRoom] = useState<GameRoom | null>(null);
+  const [loadingRoom, setLoadingRoom] = useState<boolean>(Boolean(roomCode));
+  const [fillEmptySeatsWithBots, setFillEmptySeatsWithBots] =
+    useState<boolean>(false);
+
   const [playerCount, setPlayerCount] = useState<4 | 6 | 8 | 10>(4);
   const [game, setGame] = useState<JackpotGameState | null>(null);
   const [showRulesModal, setShowRulesModal] = useState(false);
@@ -137,22 +144,33 @@ function JackpotGameContent() {
   }, []);
 
   useEffect(() => {
-    if (!roomCode) return;
-    let active = true;
+    if (!roomCode) {
+      setLoadingRoom(false);
+      return;
+    }
 
-    getGameRoom(roomCode).then((found) => {
-      if (!active || !found) return;
-      setRoom(found);
-      setPlayerCount(normalizeEvenCount(found.maxPlayers));
-      if (found.gameState && typeof found.gameState === "object") {
-        const merged = mergeRoomParticipantsIntoGame(
-          found.gameState as JackpotGameState,
-          found
-        );
-        skipNextSyncRef.current = true;
-        setGame(merged);
-      }
-    });
+    let active = true;
+    setLoadingRoom(true);
+
+    getGameRoom(roomCode)
+      .then((found) => {
+        if (!active) return;
+        if (found) {
+          setRoom(found);
+          setPlayerCount(normalizeEvenCount(found.maxPlayers));
+          if (found.gameState && typeof found.gameState === "object") {
+            const merged = mergeRoomParticipantsIntoGame(
+              found.gameState as JackpotGameState,
+              found
+            );
+            skipNextSyncRef.current = true;
+            setGame(merged);
+          }
+        }
+      })
+      .finally(() => {
+        if (active) setLoadingRoom(false);
+      });
 
     const unsubscribe = subscribeToRoom(roomCode, (updated) => {
       if (!active) return;
@@ -187,9 +205,13 @@ function JackpotGameContent() {
     return getMySeatIndex(room, myPlayerId);
   }, [room, myPlayerId]);
 
+  const humanCount = room?.participants.length ?? 0;
+  const canStartMultiplayer =
+    !roomCode || humanCount >= 2 || fillEmptySeatsWithBots;
+
   const startGame = () => {
     const count = normalizeEvenCount(playerCount);
-    const participantsInput: JackpotParticipantInput[] | undefined =
+    const humanParticipants: JackpotParticipantInput[] =
       room && room.participants.length > 0
         ? room.participants.map((p, idx) => ({
             id: p.id,
@@ -198,8 +220,52 @@ function JackpotGameContent() {
           }))
         : [{ id: myPlayerId, name: "You", seatIndex: 0 }];
 
-    const fresh = initJackpotGame(count, participantsInput);
+    const shouldAddBots = !roomCode || fillEmptySeatsWithBots;
+    const seats: (JackpotParticipantInput & { isBot?: boolean })[] =
+      humanParticipants.map((hp) => ({ ...hp, isBot: false }));
 
+    const botPool = [
+      "Amara (Bot)",
+      "Tunde (Bot)",
+      "Zainab (Bot)",
+      "Kemi (Bot)",
+      "Tobi (Bot)",
+      "Femi (Bot)",
+      "Ngozi (Bot)",
+      "Chidi (Bot)",
+      "Dami (Bot)",
+    ];
+
+    let botIdx = 0;
+    while (seats.length < count) {
+      if (!shouldAddBots) {
+        seats.push({
+          id: `open-seat-${seats.length}`,
+          name: `Seat ${seats.length + 1}`,
+          seatIndex: seats.length,
+          isBot: false,
+        });
+      } else {
+        const candidate = botPool[botIdx % botPool.length];
+        botIdx++;
+        if (!seats.some((s) => s.name === candidate)) {
+          seats.push({
+            id: `bot-${seats.length}`,
+            name: candidate,
+            seatIndex: seats.length,
+            isBot: true,
+          });
+        }
+      }
+    }
+
+    const fresh = initJackpotGame(count, seats);
+    fresh.players = fresh.players.map((player, idx) => ({
+      ...player,
+      isHuman: !seats[idx]?.isBot,
+    }));
+
+    skipNextSyncRef.current = true;
     setGame(fresh);
     setFeedError("");
     setSuspectTargetId("");
@@ -232,6 +298,14 @@ function JackpotGameContent() {
     return () => clearTimeout(timer);
   }, [game, mySeatIndex]);
 
+  if (loadingRoom) {
+    return (
+      <main className="flex min-h-screen items-center justify-center font-bold">
+        Loading JACKPOT room #{roomCode}...
+      </main>
+    );
+  }
+
   if (!game) {
     return (
       <main className="mx-auto flex min-h-screen max-w-2xl flex-col justify-center px-5 py-10">
@@ -252,14 +326,69 @@ function JackpotGameContent() {
             JACKPOT
           </h1>
 
+          {/* Live Seated Players List */}
           {room && (
-            <p className="mt-2 text-xs font-bold text-[#1A1418]/80">
-              Seated players:{" "}
-              {room.participants
-                .map((p, idx) => `${p.name} (Seat ${p.seatIndex ?? idx})`)
-                .join(", ")}{" "}
-              ({room.participants.length}/{room.maxPlayers})
-            </p>
+            <div className="mt-4 rounded-2xl border-2 border-[#1A1418] bg-[#F3ECE0] p-4">
+              <div className="flex items-center justify-between text-xs font-black uppercase">
+                <span className="inline-flex items-center gap-1.5">
+                  <Users className="h-4 w-4" /> Real Players in Room (
+                  {room.participants.length}/{room.maxPlayers})
+                </span>
+                <span className="font-code">#{room.code}</span>
+              </div>
+
+              <div className="mt-2.5 space-y-1.5">
+                {room.participants.map((p, idx) => (
+                  <div
+                    key={p.id}
+                    className="flex items-center justify-between rounded-xl border border-[#1A1418] bg-[#FBF7F0] px-3.5 py-2 text-sm font-bold"
+                  >
+                    <span>
+                      {p.name}{" "}
+                      {p.id === myPlayerId && (
+                        <span className="text-xs font-semibold text-[#1E40AF]">
+                          (You)
+                        </span>
+                      )}
+                    </span>
+                    <span className="rounded-full bg-[#F6D860] px-2.5 py-0.5 text-[11px] font-black uppercase">
+                      Seat {(p.seatIndex ?? idx) + 1}
+                      {p.isHost ? " · Host" : ""}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              {room.participants.length < 2 && (
+                <p className="mt-2.5 text-xs font-semibold text-[#1A1418]/75">
+                  Waiting for another player to join with code{" "}
+                  <strong className="font-code">{room.code}</strong>, or toggle
+                  bots below if you want to practice solo.
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Optional Bots Toggle for Room Play */}
+          {room && (
+            <div className="mt-5">
+              <button
+                type="button"
+                onClick={() => setFillEmptySeatsWithBots((prev) => !prev)}
+                className={`flex w-full items-center justify-between rounded-xl border-2 border-[#1A1418] px-4 py-3 text-left text-sm font-bold transition-colors ${
+                  fillEmptySeatsWithBots
+                    ? "bg-[#F6D860] text-[#1A1418]"
+                    : "bg-[#F3ECE0] text-[#1A1418]"
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Bot className="h-4 w-4" /> Fill Remaining Seats With Bots
+                </span>
+                <span className="font-code text-xs uppercase">
+                  {fillEmptySeatsWithBots ? "ON" : "OFF (REAL PLAYERS ONLY)"}
+                </span>
+              </button>
+            </div>
           )}
 
           <div className="mt-6">
@@ -286,10 +415,14 @@ function JackpotGameContent() {
 
           <button
             type="button"
+            disabled={!canStartMultiplayer}
             onClick={startGame}
-            className="wc-btn mt-8 w-full rounded-2xl bg-[#1E40AF] py-4 font-editorial text-2xl font-bold text-[#FBF7F0]"
+            className="wc-btn mt-8 flex w-full items-center justify-center gap-2 rounded-2xl bg-[#1E40AF] py-4 font-editorial text-2xl font-bold text-[#FBF7F0] disabled:cursor-not-allowed disabled:opacity-50"
           >
-            Start JACKPOT
+            <Play className="h-5 w-5" />
+            {room && humanCount < 2 && !fillEmptySeatsWithBots
+              ? "Waiting for 2+ Players..."
+              : "Start JACKPOT"}
           </button>
         </section>
       </main>
@@ -429,7 +562,14 @@ function JackpotGameContent() {
             >
               <div className="flex items-center justify-between gap-1">
                 <span className="truncate text-sm font-bold">
-                  {p.name} {isMe ? "(You)" : isTeammate ? "(Partner)" : ""}
+                  {p.name}{" "}
+                  {isMe
+                    ? "(You)"
+                    : isTeammate
+                    ? "(Partner)"
+                    : !p.isHuman
+                    ? "(Bot)"
+                    : ""}
                 </span>
                 <span className="rounded-full border border-[#1A1418] bg-[#FBF7F0] px-2 py-0.5 text-[10px] font-black uppercase">
                   {p.teamId.replace("team-", "T")}
