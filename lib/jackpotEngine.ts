@@ -2,6 +2,8 @@ import { CardShape, WhotCardData } from "@/types/game";
 
 export type JackpotShape = Exclude<CardShape, "whot">;
 
+export const JACKPOT_LETTERS = ["J", "A", "C", "K", "P", "O", "T"] as const;
+
 export interface JackpotParticipantInput {
   id: string;
   name: string;
@@ -14,6 +16,7 @@ export interface JackpotTeam {
   shape: JackpotShape;
   secretCode: string;
   score: number;
+  lettersEarned: number; // 0..7 -> spells J-A-C-K-P-O-T
 }
 
 export interface JackpotPlayer {
@@ -35,16 +38,27 @@ export interface PublicCodeDrop {
   timestamp: string;
 }
 
+export interface PrivateSuspectReveal {
+  id: string;
+  viewerId: string;
+  targetId: string;
+  targetName: string;
+  shownCards: WhotCardData[];
+  hasTwoDifferentShapes: boolean;
+  refreshedTargetHand: boolean;
+  summary: string;
+}
+
 export interface JackpotGameState {
   teams: JackpotTeam[];
   players: JackpotPlayer[];
   currentTurnIndex: number;
   passingHolderId: string;
-  roundNumber: number;
   publicFeed: PublicCodeDrop[];
+  privateReveal: PrivateSuspectReveal | null;
   statusMessage: string;
-  roundWinnerTeamId: string | null;
-  roundEndReason: string | null;
+  finalWinnerTeamId: string | null;
+  winReason: string | null;
 }
 
 const ALL_SHAPES: JackpotShape[] = [
@@ -73,7 +87,12 @@ function shuffle<T>(items: T[]): T[] {
   return copy;
 }
 
-function hasFourOfSameShape(hand: WhotCardData[]): JackpotShape | null {
+export function getJackpotLettersDisplay(lettersEarned: number): string {
+  const clamped = Math.max(0, Math.min(JACKPOT_LETTERS.length, lettersEarned));
+  return clamped === 0 ? "—" : JACKPOT_LETTERS.slice(0, clamped).join("-");
+}
+
+export function getFourOfSameShape(hand: WhotCardData[]): JackpotShape | null {
   for (const shape of ALL_SHAPES) {
     if (hand.filter((c) => c.shape === shape).length >= 4) {
       return shape;
@@ -82,13 +101,73 @@ function hasFourOfSameShape(hand: WhotCardData[]): JackpotShape | null {
   return null;
 }
 
-function dealRoundCards(
+export function hasTwoDifferentShapes(hand: WhotCardData[]): boolean {
+  const distinctShapes = new Set(
+    hand
+      .map((c) => c.shape)
+      .filter((s): s is JackpotShape => s !== "whot")
+  );
+  return distinctShapes.size >= 2;
+}
+
+function pickTwoCardsToShow(hand: WhotCardData[]): WhotCardData[] {
+  if (hand.length <= 2) return [...hand];
+  const distinctShapes = new Set(
+    hand
+      .map((c) => c.shape)
+      .filter((s): s is JackpotShape => s !== "whot")
+  );
+
+  if (distinctShapes.size >= 2) {
+    const chosen: WhotCardData[] = [];
+    const seen = new Set<string>();
+    for (const card of hand) {
+      if (!seen.has(card.shape)) {
+        chosen.push(card);
+        seen.add(card.shape);
+      }
+      if (chosen.length === 2) break;
+    }
+    return chosen;
+  }
+
+  return hand.slice(0, 2);
+}
+
+function createRefreshedHand(
+  players: JackpotPlayer[],
+  targetPlayerId: string,
+  seedCounterRef: { value: number }
+): WhotCardData[] {
+  const target = players.find((p) => p.id === targetPlayerId);
+  const desiredCount = Math.max(4, target?.hand.length ?? 4);
+  const activeShapeCount = Math.max(4, Math.ceil(players.length / 2));
+  const shapesInPlay = ALL_SHAPES.slice(0, activeShapeCount);
+
+  // Build a fresh hand with at least two different shapes so play can continue smoothly
+  const baseShapes = shuffle(shapesInPlay);
+  const freshHand: WhotCardData[] = [];
+
+  for (let i = 0; i < desiredCount; i++) {
+    const shape =
+      i < 2
+        ? baseShapes[i % baseShapes.length]
+        : shapesInPlay[Math.floor(Math.random() * shapesInPlay.length)];
+    freshHand.push({
+      id: `jp-ref-${Date.now()}-${seedCounterRef.value++}`,
+      shape,
+      number: 0, // Shapes-only in JACKPOT
+    });
+  }
+
+  return shuffle(freshHand);
+}
+
+function dealInitialCards(
   teams: JackpotTeam[],
   players: JackpotPlayer[],
   starterIndex: number
 ): { players: JackpotPlayer[]; passingHolderId: string } {
-  // Always use at least 4 distinct shapes (or 5 shapes for 10 players)
-  // so every player without the passing card gets 4 different shapes.
   const activeShapeCount = Math.max(4, teams.length);
   const shapesInPlay = ALL_SHAPES.slice(0, activeShapeCount);
 
@@ -106,7 +185,7 @@ function dealRoundCards(
       buckets[shape].push({
         id: `jp-${cardId++}`,
         shape,
-        number: i + 1,
+        number: 0, // Shapes-only in JACKPOT
       });
     }
   });
@@ -115,8 +194,7 @@ function dealRoundCards(
     buckets[shape] = shuffle(buckets[shape]);
   });
 
-  // Give each player 4 distinct shapes
-  const hands: WhotCardData[][] = players.map((_, playerIdx) => {
+  const hands: WhotCardData[][] = players.map(() => {
     const chosenShapes = shuffle(shapesInPlay).slice(0, 4);
     return chosenShapes.map((shape) => {
       const card = buckets[shape].pop();
@@ -124,13 +202,12 @@ function dealRoundCards(
         card ?? {
           id: `jp-${cardId++}`,
           shape,
-          number: playerIdx + 1,
+          number: 0,
         }
       );
     });
   });
 
-  // Give the 1 extra passing card to the starter (can match a shape they already hold)
   const passingShape =
     hands[starterIndex][
       Math.floor(Math.random() * hands[starterIndex].length)
@@ -139,7 +216,7 @@ function dealRoundCards(
   hands[starterIndex].push({
     id: `jp-${cardId++}`,
     shape: passingShape,
-    number: players.length + 1,
+    number: 0,
   });
 
   return {
@@ -164,6 +241,7 @@ export function initJackpotGame(
     shape: ALL_SHAPES[i],
     secretCode: generateFourDigitCode(usedCodes),
     score: 0,
+    lettersEarned: 0,
   }));
 
   const botNames = [
@@ -212,30 +290,34 @@ export function initJackpotGame(
     }
   }
 
-  const activePlayers = rawPlayers.length > 0 ? rawPlayers : [
-    {
-      id: "jp-p-1",
-      seatIndex: 0,
-      name: "You",
-      teamId: teams[0].id,
-      isHuman: true,
-      hand: [],
-      suspectLeft: 3,
-    },
-  ];
+  const activePlayers =
+    rawPlayers.length > 0
+      ? rawPlayers
+      : [
+          {
+            id: "jp-p-1",
+            seatIndex: 0,
+            name: "You",
+            teamId: teams[0].id,
+            isHuman: true,
+            hand: [],
+            suspectLeft: 3,
+          },
+        ];
 
-  const dealt = dealRoundCards(teams, activePlayers, 0);
+  const dealt = dealInitialCards(teams, activePlayers, 0);
 
   return {
     teams,
     players: dealt.players,
     currentTurnIndex: 0,
     passingHolderId: dealt.passingHolderId,
-    roundNumber: 1,
     publicFeed: [],
-    statusMessage: `Round 1 started. Tap a card to pass clockwise.`,
-    roundWinnerTeamId: null,
-    roundEndReason: null,
+    privateReveal: null,
+    statusMessage:
+      "JACKPOT started! Pass shapes clockwise, call JACKPOT for your partner when they have 4 matching shapes, and reach T to win.",
+    finalWinnerTeamId: null,
+    winReason: null,
   };
 }
 
@@ -244,7 +326,7 @@ export function passCardClockwise(
   playerId: string,
   cardId: string
 ): JackpotGameState {
-  if (state.roundWinnerTeamId) return state;
+  if (state.finalWinnerTeamId) return state;
 
   const senderIndex = state.players.findIndex((p) => p.id === playerId);
   if (senderIndex !== state.currentTurnIndex) return state;
@@ -275,40 +357,98 @@ export function passCardClockwise(
   };
 }
 
-export function canCallJackpot(player: JackpotPlayer): boolean {
-  return hasFourOfSameShape(player.hand) !== null;
+export function getPartnerForPlayer(
+  players: JackpotPlayer[],
+  player: JackpotPlayer
+): JackpotPlayer | undefined {
+  return players.find((p) => p.teamId === player.teamId && p.id !== player.id);
+}
+
+export function canCallJackpot(
+  state: JackpotGameState,
+  callerId: string
+): boolean {
+  if (state.finalWinnerTeamId) return false;
+  const caller = state.players.find((p) => p.id === callerId);
+  if (!caller) return false;
+  const partner = getPartnerForPlayer(state.players, caller);
+  if (!partner) return false;
+  return getFourOfSameShape(partner.hand) !== null;
 }
 
 export function callJackpot(
   state: JackpotGameState,
   callerId: string
 ): JackpotGameState {
-  if (state.roundWinnerTeamId) return state;
+  if (state.finalWinnerTeamId) return state;
 
   const caller = state.players.find((p) => p.id === callerId);
   if (!caller) return state;
 
-  const matchedShape = hasFourOfSameShape(caller.hand);
-  if (!matchedShape) {
-    return {
-      ...state,
-      statusMessage: `${caller.name} needs 4 cards of the same shape to call JACKPOT.`,
-    };
-  }
-
   const callerTeam = state.teams.find((t) => t.id === caller.teamId);
   if (!callerTeam) return state;
 
-  const updatedTeams = state.teams.map((t) =>
-    t.id === callerTeam.id ? { ...t, score: t.score + 1 } : t
+  const partner = getPartnerForPlayer(state.players, caller);
+  if (!partner) {
+    return {
+      ...state,
+      statusMessage: `${caller.name} needs a partner on ${callerTeam.name} to call JACKPOT.`,
+    };
+  }
+
+  const partnerMatchedShape = getFourOfSameShape(partner.hand);
+  const seedCounter = { value: 1 };
+
+  // Wrong / premature call: partner does NOT have 4 of the same shape yet -> minus 1 letter
+  if (!partnerMatchedShape) {
+    const nextLetters = Math.max(0, callerTeam.lettersEarned - 1);
+    const updatedTeams = state.teams.map((t) =>
+      t.id === callerTeam.id
+        ? { ...t, lettersEarned: nextLetters, score: nextLetters }
+        : t
+    );
+
+    return {
+      ...state,
+      teams: updatedTeams,
+      statusMessage: `Missed JACKPOT! ${caller.name} called JACKPOT for ${partner.name}, who does not have 4 matching shapes yet. ${callerTeam.name} loses a letter (${getJackpotLettersDisplay(nextLetters)}).`,
+    };
+  }
+
+  // Valid call: partner has 4 matching shapes -> advance J-A-C-K-P-O-T and refresh ONLY the partner's hand
+  const nextLetters = Math.min(
+    JACKPOT_LETTERS.length,
+    callerTeam.lettersEarned + 1
   );
+  const earnedLetter = JACKPOT_LETTERS[nextLetters - 1];
+  const updatedTeams = state.teams.map((t) =>
+    t.id === callerTeam.id
+      ? { ...t, lettersEarned: nextLetters, score: nextLetters }
+      : t
+  );
+
+  const refreshedPartnerHand = createRefreshedHand(
+    state.players,
+    partner.id,
+    seedCounter
+  );
+  const updatedPlayers = state.players.map((p) =>
+    p.id === partner.id ? { ...p, hand: refreshedPartnerHand } : p
+  );
+
+  const wonGame = nextLetters >= JACKPOT_LETTERS.length;
 
   return {
     ...state,
     teams: updatedTeams,
-    roundWinnerTeamId: callerTeam.id,
-    roundEndReason: `${caller.name} called JACKPOT with 4 ${matchedShape.toUpperCase()} cards.`,
-    statusMessage: `JACKPOT! ${callerTeam.name} wins Round ${state.roundNumber}.`,
+    players: updatedPlayers,
+    finalWinnerTeamId: wonGame ? callerTeam.id : null,
+    winReason: wonGame
+      ? `${callerTeam.name} completed J-A-C-K-P-O-T when ${caller.name} called JACKPOT for ${partner.name}!`
+      : null,
+    statusMessage: wonGame
+      ? `FINAL WINNER! ${callerTeam.name} reached T in J-A-C-K-P-O-T! ${partner.name}'s cards refreshed.`
+      : `JACKPOT for ${partner.name}! ${caller.name} earned "${earnedLetter}" (${getJackpotLettersDisplay(nextLetters)}) for ${callerTeam.name}. Only ${partner.name}'s cards refreshed.`,
   };
 }
 
@@ -317,15 +457,25 @@ export function callSuspect(
   accuserId: string,
   targetPlayerId: string
 ): JackpotGameState {
-  if (state.roundWinnerTeamId) return state;
+  if (state.finalWinnerTeamId) return state;
 
   const accuserIndex = state.players.findIndex((p) => p.id === accuserId);
-  const target = state.players.find((p) => p.id === targetPlayerId);
-  if (accuserIndex === -1 || !target || accuserId === targetPlayerId) {
+  const targetIndex = state.players.findIndex((p) => p.id === targetPlayerId);
+  if (accuserIndex === -1 || targetIndex === -1 || accuserId === targetPlayerId) {
     return state;
   }
 
   const accuser = state.players[accuserIndex];
+  const target = state.players[targetIndex];
+
+  // Cannot suspect your own partner—opponents only
+  if (accuser.teamId === target.teamId) {
+    return {
+      ...state,
+      statusMessage: `You cannot SUSPECT your partner (${target.name}). Choose an opponent.`,
+    };
+  }
+
   if (accuser.suspectLeft <= 0) {
     return {
       ...state,
@@ -333,50 +483,56 @@ export function callSuspect(
     };
   }
 
-  const matchedShape = hasFourOfSameShape(target.hand);
+  const shownCards = pickTwoCardsToShow(target.hand);
+  const targetHasTwoDifferentShapes = hasTwoDifferentShapes(target.hand);
   const nextSuspectLeft = accuser.suspectLeft - 1;
-  const updatedPlayers = state.players.map((p, idx) =>
-    idx === accuserIndex ? { ...p, suspectLeft: nextSuspectLeft } : p
-  );
+  const seedCounter = { value: 1 };
 
-  if (matchedShape) {
-    const accuserTeam = state.teams.find((t) => t.id === accuser.teamId)!;
-    const updatedTeams = state.teams.map((t) =>
-      t.id === accuserTeam.id ? { ...t, score: t.score + 1 } : t
-    );
+  // If the suspected player cannot show two different shapes, only their cards refresh
+  const shouldRefreshTarget = !targetHasTwoDifferentShapes;
+  const updatedPlayers = state.players.map((p, idx) => {
+    if (idx === accuserIndex) {
+      return { ...p, suspectLeft: nextSuspectLeft };
+    }
+    if (idx === targetIndex && shouldRefreshTarget) {
+      return {
+        ...p,
+        hand: createRefreshedHand(state.players, target.id, seedCounter),
+      };
+    }
+    return p;
+  });
 
-    return {
-      ...state,
-      teams: updatedTeams,
-      players: updatedPlayers,
-      roundWinnerTeamId: accuserTeam.id,
-      roundEndReason: `${accuser.name} caught ${target.name} with 4 ${matchedShape.toUpperCase()} cards.`,
-      statusMessage: `SUSPECT HIT! ${accuserTeam.name} wins Round ${state.roundNumber}.`,
-    };
-  } else {
-    return {
-      ...state,
-      players: updatedPlayers,
-      statusMessage: `FALSE SUSPECT! ${target.name} does not have 4 of a kind. ${accuser.name} has ${nextSuspectLeft} SUSPECT left.`,
-    };
-  }
-}
-
-export function startNextJackpotRound(state: JackpotGameState): JackpotGameState {
-  const nextRound = state.roundNumber + 1;
-  const starterIndex = (nextRound - 1) % state.players.length;
-  const dealt = dealRoundCards(state.teams, state.players, starterIndex);
+  const reveal: PrivateSuspectReveal = {
+    id: `reveal-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    viewerId: accuser.id,
+    targetId: target.id,
+    targetName: target.name,
+    shownCards,
+    hasTwoDifferentShapes: targetHasTwoDifferentShapes,
+    refreshedTargetHand: shouldRefreshTarget,
+    summary: shouldRefreshTarget
+      ? `${target.name} could not show two different shapes — only ${target.name}'s cards refreshed.`
+      : `${target.name} showed two different shapes privately to ${accuser.name}.`,
+  };
 
   return {
     ...state,
-    players: dealt.players,
-    currentTurnIndex: starterIndex,
-    passingHolderId: dealt.passingHolderId,
-    roundNumber: nextRound,
-    publicFeed: [],
-    roundWinnerTeamId: null,
-    roundEndReason: null,
-    statusMessage: `Round ${nextRound} started. Tap a card to pass clockwise.`,
+    players: updatedPlayers,
+    privateReveal: reveal,
+    statusMessage: shouldRefreshTarget
+      ? `SUSPECT caught ${target.name}! They could not show two different shapes, so only ${target.name}'s cards refreshed.`
+      : `${accuser.name} suspected ${target.name}. ${target.name} showed two different shapes privately to ${accuser.name}.`,
+  };
+}
+
+export function clearPrivateSuspectReveal(
+  state: JackpotGameState
+): JackpotGameState {
+  if (!state.privateReveal) return state;
+  return {
+    ...state,
+    privateReveal: null,
   };
 }
 

@@ -15,6 +15,7 @@ import {
   RotateCcw,
   ShieldAlert,
   Users,
+  X,
 } from "lucide-react";
 import WhotCard from "@/components/cards/WhotCard";
 import {
@@ -29,12 +30,13 @@ import {
   callJackpot,
   callSuspect,
   canCallJackpot,
+  clearPrivateSuspectReveal,
+  getJackpotLettersDisplay,
   initJackpotGame,
   JackpotGameState,
   JackpotParticipantInput,
   passCardClockwise,
   postCodeToPublicFeed,
-  startNextJackpotRound,
 } from "@/lib/jackpotEngine";
 
 function normalizeEvenCount(n: number): 4 | 6 | 8 | 10 {
@@ -209,8 +211,7 @@ function JackpotGameContent() {
   const canStartMultiplayer =
     !roomCode || humanCount >= 2 || fillEmptySeatsWithBots;
 
-  const startGame = () => {
-    const count = normalizeEvenCount(playerCount);
+  const buildFreshMatch = (count: 4 | 6 | 8 | 10): JackpotGameState => {
     const humanParticipants: JackpotParticipantInput[] =
       room && room.participants.length > 0
         ? room.participants.map((p, idx) => ({
@@ -264,11 +265,18 @@ function JackpotGameContent() {
       ...player,
       isHuman: !seats[idx]?.isBot,
     }));
+    return fresh;
+  };
+
+  const startGame = () => {
+    const count = normalizeEvenCount(playerCount);
+    const fresh = buildFreshMatch(count);
 
     skipNextSyncRef.current = true;
     setGame(fresh);
     setFeedError("");
     setSuspectTargetId("");
+    setPeekTwoCards(false);
     if (roomCode) {
       void updateRoomGameState(roomCode, fresh);
     }
@@ -276,14 +284,14 @@ function JackpotGameContent() {
 
   // Bot turn simulation ONLY for explicit bot seats (and only on host/seat 0)
   useEffect(() => {
-    if (!game || game.roundWinnerTeamId) return;
+    if (!game || game.finalWinnerTeamId) return;
     if (mySeatIndex !== 0) return;
 
     const active = game.players[game.currentTurnIndex];
     if (!active || active.isHuman || !active.name.endsWith("(Bot)")) return;
 
     const timer = setTimeout(() => {
-      if (canCallJackpot(active)) {
+      if (canCallJackpot(game, active.id)) {
         setGame((prev) => (prev ? callJackpot(prev, active.id) : prev));
         return;
       }
@@ -435,16 +443,20 @@ function JackpotGameContent() {
     game.players[0];
 
   const isHumanTurn =
-    !game.roundWinnerTeamId &&
+    !game.finalWinnerTeamId &&
     game.players[game.currentTurnIndex]?.id === human.id;
   const partners = game.players.filter(
     (p) => p.teamId === human.teamId && p.id !== human.id
   );
   const opponents = game.players.filter((p) => p.teamId !== human.teamId);
   const myTeam = game.teams.find((t) => t.id === human.teamId);
-  const winnerTeam = game.roundWinnerTeamId
-    ? game.teams.find((t) => t.id === game.roundWinnerTeamId)
+  const winnerTeam = game.finalWinnerTeamId
+    ? game.teams.find((t) => t.id === game.finalWinnerTeamId)
     : null;
+  const myPrivateReveal =
+    game.privateReveal && game.privateReveal.viewerId === human.id
+      ? game.privateReveal
+      : null;
 
   const handlePublicDrop = (e: React.FormEvent) => {
     e.preventDefault();
@@ -474,7 +486,7 @@ function JackpotGameContent() {
             JACKPOT
           </h1>
           <span className="font-code rounded-full border border-[#1A1418] bg-[#C8B6E2] px-2.5 py-0.5 text-xs font-bold">
-            Round {game.roundNumber}
+            Goal: J-A-C-K-P-O-T
           </span>
           {room && (
             <span className="font-code rounded-full border border-[#1A1418] bg-[#F6D860] px-2.5 py-0.5 text-xs font-black">
@@ -513,7 +525,7 @@ function JackpotGameContent() {
         </section>
       )}
 
-      {/* Team Scoreboard */}
+      {/* Team J-A-C-K-P-O-T Progress */}
       <section className="my-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3 lg:grid-cols-5">
         {game.teams.map((t) => {
           const isMine = t.id === human.teamId;
@@ -526,10 +538,13 @@ function JackpotGameContent() {
             >
               <div className="flex items-center justify-between gap-1">
                 <span className="text-xs font-black uppercase">{t.name}</span>
-                <span className="font-editorial text-xl font-black">
-                  {t.score}
+                <span className="font-code text-xs font-black">
+                  {t.lettersEarned}/7
                 </span>
               </div>
+              <p className="font-editorial mt-1 text-base font-black tracking-wider text-[#1A1418]">
+                {getJackpotLettersDisplay(t.lettersEarned)}
+              </p>
               {isMine && (
                 <p className="mt-0.5 text-[11px] font-bold text-[#1A1418]/75">
                   Shared Code: {t.secretCode}
@@ -540,11 +555,46 @@ function JackpotGameContent() {
         })}
       </section>
 
+      {/* Private Two-Card Suspect Reveal (Visible Only to Accuser) */}
+      {myPrivateReveal && (
+        <section className="my-2 rounded-2xl border-2 border-[#1A1418] bg-[#C8B6E2] p-4 wc-card-shadow">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <span className="text-xs font-black uppercase tracking-wider text-[#1A1418]">
+                Private SUSPECT View (Only You Can See This)
+              </span>
+              <p className="mt-0.5 text-xs font-bold text-[#1A1418]">
+                {myPrivateReveal.summary}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setGame(clearPrivateSuspectReveal(game))}
+              className="wc-btn rounded-lg bg-[#FBF7F0] p-1.5 text-[#1A1418]"
+              aria-label="Close private reveal"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="mt-3 flex flex-wrap items-center gap-3">
+            {myPrivateReveal.shownCards.map((card) => (
+              <div key={card.id} className="flex flex-col items-center">
+                <WhotCard card={card} size="sm" disabled />
+                <span className="mt-1 rounded-full border border-[#1A1418] bg-[#FBF7F0] px-2 py-0.5 text-[10px] font-black uppercase">
+                  {card.shape}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* Table Seats */}
       <section className="my-2 grid grid-cols-2 gap-2.5 sm:grid-cols-4">
         {game.players.map((p, idx) => {
           const isTurn =
-            game.currentTurnIndex === idx && !game.roundWinnerTeamId;
+            game.currentTurnIndex === idx && !game.finalWinnerTeamId;
           const isMe = p.id === human.id;
           const isTeammate = p.teamId === human.teamId && !isMe;
           return (
@@ -590,7 +640,7 @@ function JackpotGameContent() {
 
       {/* Status + Actions + Public Code Feed */}
       <section className="my-3 grid grid-cols-1 gap-4 lg:grid-cols-3">
-        {/* Call JACKPOT & Suspect */}
+        {/* Call JACKPOT for Partner & Suspect Opponent */}
         <div className="flex flex-col justify-between rounded-3xl border-2 border-[#1A1418] bg-[#FBF7F0] p-4 wc-card-shadow">
           <p className="rounded-xl border border-[#1A1418] bg-[#F3ECE0] px-3 py-2 text-xs font-bold">
             {game.statusMessage}
@@ -598,17 +648,21 @@ function JackpotGameContent() {
 
           <button
             type="button"
-            disabled={!canCallJackpot(human) || Boolean(game.roundWinnerTeamId)}
+            disabled={
+              partners.length === 0 || Boolean(game.finalWinnerTeamId)
+            }
             onClick={() => setGame(callJackpot(game, human.id))}
             className="wc-btn mt-3 w-full rounded-xl bg-[#F6D860] py-2.5 font-editorial text-xl font-black text-[#1A1418] disabled:opacity-50"
           >
-            Call JACKPOT!
+            {canCallJackpot(game, human.id)
+              ? "Call JACKPOT for Partner!"
+              : "Call JACKPOT for Partner"}
           </button>
 
           <div className="mt-3 border-t border-[#1A1418]/20 pt-3">
             <span className="inline-flex items-center gap-1 text-[11px] font-black uppercase">
-              <ShieldAlert className="h-3.5 w-3.5 text-[#C81D3B]" /> SUSPECT (
-              {human.suspectLeft} left)
+              <ShieldAlert className="h-3.5 w-3.5 text-[#C81D3B]" /> SUSPECT
+              Opponent ({human.suspectLeft} left)
             </span>
             <div className="mt-1.5 flex gap-2">
               <select
@@ -697,7 +751,7 @@ function JackpotGameContent() {
           <div className="mt-2 max-h-36 space-y-1.5 overflow-y-auto pr-1">
             {game.publicFeed.length === 0 ? (
               <p className="text-xs text-[#1A1418]/70">
-                No code drops yet this round.
+                No code drops yet.
               </p>
             ) : (
               game.publicFeed.map((item) => (
@@ -779,17 +833,21 @@ function JackpotGameContent() {
             </h2>
             <ul className="mt-4 space-y-2 text-sm">
               <li>
-                • <strong>Pass Clockwise:</strong> On your turn, tap a card to
-                pass it clockwise to the next player.
+                • <strong>Shapes Only:</strong> Matches use shapes only—no
+                numbers.
               </li>
               <li>
-                • <strong>4 of a Kind:</strong> Collect 4 cards of the same kind
-                to call <strong>JACKPOT</strong> and score a point for your team.
+                • <strong>Partner JACKPOT & J-A-C-K-P-O-T:</strong> Call
+                JACKPOT for your partner when they have 4 matching shapes to
+                advance <strong>J-A-C-K-P-O-T</strong> and refresh{" "}
+                <strong>only your partner&apos;s</strong> cards. Calling early
+                minuses a letter. First to <strong>T</strong> wins.
               </li>
               <li>
-                • <strong>SUSPECT Allowance:</strong> Each player has up to{" "}
-                <strong>3 SUSPECT</strong> callouts per game to catch an
-                opponent holding 4 of a kind.
+                • <strong>SUSPECT (Opponents Only):</strong> Suspect an
+                opponent to privately view 2 cards of their shapes. If they
+                cannot show two different shapes,{" "}
+                <strong>only that player&apos;s</strong> cards refresh.
               </li>
               <li>
                 • <strong>Public Code Drop:</strong> Post 4-digit codes and notes
@@ -807,27 +865,35 @@ function JackpotGameContent() {
         </div>
       )}
 
-      {/* Round Winner Modal */}
+      {/* Final Winner Modal (First to T) */}
       {winnerTeam && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#1A1418]/65 p-4">
           <div className="w-full max-w-sm rounded-3xl border-2 border-[#1A1418] bg-[#F6D860] p-8 text-center wc-card-shadow">
             <h2 className="font-editorial text-4xl font-black text-[#1A1418]">
-              {winnerTeam.name} Wins Round {game.roundNumber}!
+              {winnerTeam.name} Wins!
             </h2>
-            {game.roundEndReason && (
+            <p className="mt-1 font-code text-sm font-black uppercase">
+              {getJackpotLettersDisplay(winnerTeam.lettersEarned)}
+            </p>
+            {game.winReason && (
               <p className="mt-2 text-xs font-bold text-[#1A1418]/85">
-                {game.roundEndReason}
+                {game.winReason}
               </p>
             )}
             <button
               type="button"
               onClick={() => {
+                const fresh = buildFreshMatch(normalizeEvenCount(playerCount));
+                skipNextSyncRef.current = true;
+                setGame(fresh);
                 setPeekTwoCards(false);
-                setGame(startNextJackpotRound(game));
+                if (roomCode) {
+                  void updateRoomGameState(roomCode, fresh);
+                }
               }}
               className="wc-btn mt-6 inline-flex w-full items-center justify-center gap-2 rounded-2xl bg-[#1E40AF] py-3.5 font-bold text-[#FBF7F0]"
             >
-              <RotateCcw className="h-4 w-4" /> Start Round {game.roundNumber + 1}
+              <RotateCcw className="h-4 w-4" /> Play New Match
             </button>
             <Link
               href="/"
